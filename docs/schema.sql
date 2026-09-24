@@ -1,0 +1,97 @@
+-- AST System SQLite 数据库初始化脚本
+-- 数据库文件默认位置：%LOCALAPPDATA%\ASTSystem\data\ast_system.sqlite3
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS projects (
+    project_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    source_type TEXT NOT NULL CHECK(source_type IN ('directory', 'zip')),
+    source_path TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    current_version_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS project_versions (
+    version_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    version_number INTEGER NOT NULL,
+    source_type TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    workspace_path TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('scanning', 'ready', 'failed')),
+    error_message TEXT,
+    imported_at TEXT NOT NULL,
+    UNIQUE(project_id, content_hash),
+    FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    file_id TEXT PRIMARY KEY,
+    version_id TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    absolute_path TEXT NOT NULL,
+    language TEXT NOT NULL,
+    extension TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    encoding TEXT NOT NULL DEFAULT 'utf-8',
+    parse_status TEXT NOT NULL,
+    error_message TEXT,
+    UNIQUE(version_id, relative_path),
+    FOREIGN KEY(version_id) REFERENCES project_versions(version_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS code_chunks (
+    chunk_id TEXT PRIMARY KEY,
+    file_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    node_type TEXT NOT NULL,
+    symbol_name TEXT,
+    parent_symbol TEXT,
+    start_line INTEGER NOT NULL CHECK(start_line >= 1),
+    end_line INTEGER NOT NULL CHECK(end_line >= start_line),
+    start_column INTEGER NOT NULL DEFAULT 0,
+    end_column INTEGER NOT NULL DEFAULT 0,
+    content TEXT NOT NULL,
+    chunk_hash TEXT NOT NULL,
+    parse_mode TEXT NOT NULL CHECK(parse_mode IN ('ast', 'fixed')),
+    created_at TEXT NOT NULL,
+    UNIQUE(file_id, chunk_index),
+    FOREIGN KEY(file_id) REFERENCES files(file_id) ON DELETE CASCADE
+);
+
+-- 后续问答与证据功能预留表
+CREATE TABLE IF NOT EXISTS conversations (
+    conversation_id TEXT PRIMARY KEY,
+    project_id TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    message_id TEXT PRIMARY KEY,
+    conversation_id TEXT,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS evidences (
+    evidence_id TEXT PRIMARY KEY,
+    message_id TEXT,
+    chunk_id TEXT NOT NULL,
+    label TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS evidence_scores (
+    score_id TEXT PRIMARY KEY,
+    message_id TEXT,
+    score REAL,
+    level TEXT,
+    reason TEXT
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_files_version ON files(version_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_file ON code_chunks(file_id);
