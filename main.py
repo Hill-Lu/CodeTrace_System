@@ -9,7 +9,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSettings, Signal, QThread, QObject, QRect, QSize
+from PySide6.QtCore import Qt, QSettings, Signal, QThread, QObject, QRect, QSize, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QPainter
 from PySide6.QtWidgets import (
     QApplication,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QPlainTextEdit,
+    QProgressBar,
     QSplitter,
     QStatusBar,
     QTableWidget,
@@ -42,6 +43,8 @@ from PySide6.QtWidgets import (
 
 from app.database import Repository
 from app.project_service import ProjectService
+from app.embedding_service import EmbeddingService
+from app.vector_service import VectorService
 
 
 SUPPORTED_SUFFIXES = {
@@ -160,16 +163,26 @@ class SettingsDialog(QDialog):
         self.chat_model = QLineEdit(settings.value("chat/model", ""))
         self.chat_key = QLineEdit(settings.value("chat/key", ""))
         self.chat_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.embedding_url = QLineEdit(settings.value("embedding/url", ""))
+        workspace_value = settings.value("embedding/workspace_id", "").strip()
+        default_url = settings.value("embedding/url", "") or (f"https://{workspace_value}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1" if workspace_value else "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        self.embedding_url = QLineEdit(default_url)
         self.embedding_model = QLineEdit(settings.value("embedding/model", "text-embedding-v4"))
         self.embedding_key = QLineEdit(settings.value("embedding/key", ""))
         self.embedding_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.embedding_workspace = QLineEdit(settings.value("embedding/workspace_id", ""))
+        self.embedding_dimensions = QLineEdit(settings.value("embedding/dimensions", "1024"))
+        self.embedding_batch_size = QLineEdit(settings.value("embedding/batch_size", "10"))
+        self.embedding_top_k = QLineEdit(settings.value("embedding/top_k", "8"))
         form.addRow("Chat API 地址", self.chat_url)
         form.addRow("Chat 模型", self.chat_model)
         form.addRow("Chat API 密钥", self.chat_key)
+        form.addRow("百炼 WorkspaceId", self.embedding_workspace)
         form.addRow("Embedding API 地址", self.embedding_url)
         form.addRow("Embedding 模型", self.embedding_model)
         form.addRow("Embedding API 密钥", self.embedding_key)
+        form.addRow("向量维度", self.embedding_dimensions)
+        form.addRow("批大小（最多 10）", self.embedding_batch_size)
+        form.addRow("检索返回数", self.embedding_top_k)
 
         note = QLabel("密钥只保存到本机配置，不写入项目代码。")
         note.setObjectName("mutedLabel")
@@ -180,22 +193,41 @@ class SettingsDialog(QDialog):
         layout.addWidget(QLabel("配置模型后，后续阶段即可接入代码向量化和问答。"))
         layout.addLayout(form)
         layout.addWidget(note)
+        skip = QPushButton("稍后配置")
+        skip.clicked.connect(self.skip)
+        layout.addWidget(skip)
         layout.addWidget(buttons)
 
     def save(self) -> None:
+        embedding_url = self.embedding_url.text().strip()
+        if not embedding_url:
+            workspace = self.embedding_workspace.text().strip()
+            embedding_url = (f"https://{workspace}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+                             if workspace else "https://dashscope.aliyuncs.com/compatible-mode/v1")
         values = {
             "chat/url": self.chat_url.text().strip(),
             "chat/model": self.chat_model.text().strip(),
             "chat/key": self.chat_key.text(),
-            "embedding/url": self.embedding_url.text().strip(),
+            "embedding/workspace_id": self.embedding_workspace.text().strip(),
+            "embedding/url": embedding_url,
             "embedding/model": self.embedding_model.text().strip(),
             "embedding/key": self.embedding_key.text(),
+            "embedding/dimensions": self.embedding_dimensions.text().strip() or "1024",
+            "embedding/batch_size": self.embedding_batch_size.text().strip() or "10",
+            "embedding/top_k": self.embedding_top_k.text().strip() or "8",
+            "embedding/wizard_seen": "true",
         }
         for key, value in values.items():
             self.settings.setValue(key, value)
         self.settings.sync()
         self.settings_saved.emit(values)
         self.accept()
+
+    def skip(self) -> None:
+        """记录用户暂时跳过配置，后续在需要向量化时再次提示。"""
+        self.settings.setValue("embedding/wizard_seen", "true")
+        self.settings.sync()
+        self.reject()
 
 
 class CodeLensWindow(QMainWindow):
@@ -206,6 +238,10 @@ class CodeLensWindow(QMainWindow):
         app_data = Path.home() / "AppData" / "Local" / "ASTSystem"
         self.repository = Repository(app_data / "data" / "ast_system.sqlite3")
         self.project_service = ProjectService(self.repository, app_data)
+        self.embedding_service = EmbeddingService()
+        self.vector_service = VectorService(app_data, self.repository)
+        self.embedding_thread: QThread | None = None
+        self.embedding_worker: EmbeddingWorker | None = None
         self.current_version_id: str | None = None
         self.project_display_name = ""
         self.setWindowTitle("基于 AST 分块的多语言代码语义检索与可追溯问答系统")
@@ -214,7 +250,14 @@ class CodeLensWindow(QMainWindow):
         self._build_menu()
         self._build_ui()
         self._apply_style()
+        self.import_progress = QProgressBar(self)
+        self.import_progress.setRange(0, 0)
+        self.import_progress.setFixedWidth(230)
+        self.import_progress.setTextVisible(False)
+        self.import_progress.hide()
+        self.statusBar().addPermanentWidget(self.import_progress)
         self.statusBar().showMessage("请选择一个项目目录开始")
+        QTimer.singleShot(0, self.maybe_show_embedding_wizard)
 
     def _build_menu(self) -> None:
         menu = self.menuBar().addMenu("项目")
@@ -225,6 +268,9 @@ class CodeLensWindow(QMainWindow):
         zip_action = QAction("导入 ZIP 项目", self)
         zip_action.triggered.connect(self.import_zip)
         menu.addAction(zip_action)
+        vector_action = QAction("生成当前版本向量", self)
+        vector_action.triggered.connect(self.start_embedding)
+        menu.addAction(vector_action)
         menu.addSeparator()
         quit_action = QAction("退出", self)
         quit_action.triggered.connect(self.close)
@@ -317,6 +363,12 @@ class CodeLensWindow(QMainWindow):
         self.file_title.setObjectName("sectionTitle")
         bar.addWidget(self.file_title)
         bar.addStretch()
+        self.vector_status_label = QLabel("向量：未生成")
+        self.vector_status_label.setObjectName("mutedLabel")
+        bar.addWidget(self.vector_status_label)
+        self.embed_button = QPushButton("生成向量")
+        self.embed_button.clicked.connect(self.start_embedding)
+        bar.addWidget(self.embed_button)
         self.location_label = QLabel("未选择文件")
         self.location_label.setObjectName("mutedLabel")
         bar.addWidget(self.location_label)
@@ -330,9 +382,9 @@ class CodeLensWindow(QMainWindow):
         self.code_view.update_line_number_width(0)
         CodeHighlighter(self.code_view.document())
 
-        self.chunk_table = QTableWidget(0, 7)
+        self.chunk_table = QTableWidget(0, 8)
         self.chunk_table.setMinimumHeight(0)
-        self.chunk_table.setHorizontalHeaderLabels(["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源"])
+        self.chunk_table.setHorizontalHeaderLabels(["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源", "相似度"])
         self.chunk_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.chunk_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.chunk_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -385,10 +437,10 @@ class CodeLensWindow(QMainWindow):
         self.question_input.setPlaceholderText("例如：这个项目的用户登录流程在哪里实现？")
         layout.addWidget(self.question_input)
         buttons = QHBoxLayout()
-        buttons.addWidget(QLabel("首版页面：问答接口待接入"))
+        buttons.addWidget(QLabel("输入问题后检索当前版本代码"))
         buttons.addStretch()
-        ask = QPushButton("发送问题")
-        ask.clicked.connect(self.ask_question)
+        ask = QPushButton("语义检索")
+        ask.clicked.connect(self.run_semantic_search)
         buttons.addWidget(ask)
         layout.addLayout(buttons)
         return panel
@@ -458,12 +510,15 @@ class CodeLensWindow(QMainWindow):
 
     def _start_import(self, source_type: str, path: Path) -> None:
         # 导入放在后台线程中执行，避免扫描大型项目时冻结界面。
-        self.statusBar().showMessage("正在扫描项目，请稍候…")
+        self.import_progress.show()
+        self.import_progress.setRange(0, 0)
+        self.statusBar().showMessage("准备导入项目…")
         self.import_thread = QThread(self)
         self.import_worker = ImportWorker(self.project_service, source_type, path)
         self.import_worker.moveToThread(self.import_thread)
         self.import_thread.started.connect(self.import_worker.run)
         self.import_worker.finished.connect(self._import_finished)
+        self.import_worker.progress.connect(self._import_progress)
         self.import_worker.failed.connect(self._import_failed)
         self.import_worker.finished.connect(self.import_thread.quit)
         self.import_worker.failed.connect(self.import_thread.quit)
@@ -471,15 +526,28 @@ class CodeLensWindow(QMainWindow):
         self.import_thread.finished.connect(self.import_thread.deleteLater)
         self.import_thread.start()
 
+    def _import_progress(self, stage: str, current: int, total: int) -> None:
+        """在主线程更新导入进度条和状态文字。"""
+        if total > 0:
+            self.import_progress.setRange(0, total)
+            self.import_progress.setValue(min(current, total))
+            self.statusBar().showMessage(f"{stage}：{current}/{total}")
+        else:
+            self.import_progress.setRange(0, 0)
+            self.statusBar().showMessage(f"{stage}：已处理 {current} 个文件")
+
     def _import_finished(self, version) -> None:
+        self.import_progress.hide()
         # 导入完成后刷新项目树、版本标签和 SQLite 中的代码块列表。
         self.current_version_id = version.version_id
         self.load_project(version.root, version.project_name)
         self.populate_chunks(version.version_id)
         self.project_label.setText(f"{version.project_name} · v{version.version_number}")
-        self.statusBar().showMessage(f"导入完成：{version.file_count} 个文件，{version.chunk_count} 个代码块，跳过 {version.skipped_count} 个")
+        self.refresh_vector_status()
+        self.statusBar().showMessage(f"导入完成：{version.file_count} 个文件，{version.chunk_count} 个代码块，跳过 {version.skipped_count} 个，失败 {version.failed_count} 个")
 
     def _import_failed(self, message: str) -> None:
+        self.import_progress.hide()
         QMessageBox.critical(self, "导入失败", message)
         self.statusBar().showMessage("项目导入失败")
 
@@ -489,11 +557,134 @@ class CodeLensWindow(QMainWindow):
         for row in rows:
             index = self.chunk_table.rowCount()
             self.chunk_table.insertRow(index)
-            values = [row["relative_path"], row["language"], row["node_type"], row["symbol_name"] or "（未命名）", str(row["start_line"]), str(row["end_line"]), row["parse_mode"]]
+            values = [row["relative_path"], row["language"], row["node_type"], row["symbol_name"] or "（未命名）", str(row["start_line"]), str(row["end_line"]), row["parse_mode"], ""]
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 if column == 0: item.setData(Qt.ItemDataRole.UserRole, row["absolute_path"])
                 self.chunk_table.setItem(index, column, item)
+
+    def _embedding_config(self) -> dict[str, str]:
+        """读取本机 Embedding 配置，不从项目文件读取密钥。"""
+        workspace = self.settings.value("embedding/workspace_id", "").strip()
+        base_url = self.settings.value("embedding/url", "").strip()
+        if not base_url:
+            base_url = (f"https://{workspace}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+                        if workspace else "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        return {
+            "api_key": self.settings.value("embedding/key", "").strip(),
+            "base_url": base_url,
+            "model": self.settings.value("embedding/model", "text-embedding-v4").strip() or "text-embedding-v4",
+            "dimensions": self.settings.value("embedding/dimensions", "1024").strip() or "1024",
+            "batch_size": self.settings.value("embedding/batch_size", "10").strip() or "10",
+            "top_k": self.settings.value("embedding/top_k", "8").strip() or "8",
+        }
+
+    def maybe_show_embedding_wizard(self) -> None:
+        if self.settings.value("embedding/wizard_seen", "false") == "true":
+            return
+        dialog = SettingsDialog(self.settings, self)
+        dialog.setWindowTitle("首次使用配置向导")
+        dialog.setModal(True)
+        dialog.exec()
+
+    def open_settings(self) -> None:
+        dialog = SettingsDialog(self.settings, self)
+        dialog.settings_saved.connect(self._settings_saved)
+        dialog.exec()
+
+    def refresh_vector_status(self) -> None:
+        """根据本地配置和当前版本索引刷新界面状态。"""
+        if not self.current_version_id:
+            self.vector_status_label.setText("向量：未打开项目")
+            return
+        cfg = self._embedding_config()
+        if not cfg["api_key"]:
+            self.vector_status_label.setText("向量：未配置")
+            return
+        index = self.repository.find_ready_vector_index(self.current_version_id, cfg["model"], int(cfg["dimensions"]))
+        self.vector_status_label.setText("向量：已完成" if index and Path(index["index_path"]).is_file() else "向量：未生成")
+
+    def _settings_saved(self, _values: dict) -> None:
+        self.refresh_vector_status()
+        self.statusBar().showMessage("模型与 API 配置已保存")
+
+    def _has_embedding_config(self) -> bool:
+        if self._embedding_config()["api_key"]:
+            return True
+        dialog = SettingsDialog(self.settings, self)
+        dialog.setWindowTitle("请先配置 Embedding")
+        return dialog.exec() == QDialog.DialogCode.Accepted and bool(self._embedding_config()["api_key"])
+
+    def start_embedding(self) -> None:
+        if not self.current_version_id:
+            QMessageBox.information(self, "尚未打开项目", "请先导入项目并生成 AST 代码块。")
+            return
+        if not self._has_embedding_config():
+            self.statusBar().showMessage("未配置 Embedding API Key")
+            return
+        chunks = self.repository.list_chunks(self.current_version_id)
+        if not chunks:
+            QMessageBox.information(self, "没有代码块", "当前版本没有可向量化的代码块。")
+            return
+        cfg = self._embedding_config()
+        existing = self.repository.find_ready_vector_index(self.current_version_id, cfg["model"], int(cfg["dimensions"]))
+        if existing and Path(existing["index_path"]).is_file():
+            self.refresh_vector_status()
+            self.statusBar().showMessage("当前版本已有可用向量索引")
+            return
+        self.vector_status_label.setText("向量：生成中")
+        self.embed_button.setEnabled(False)
+        self.embedding_thread = QThread(self)
+        self.embedding_worker = EmbeddingWorker(self.embedding_service, self.vector_service, self.repository, self.current_version_id, chunks, cfg)
+        self.embedding_worker.moveToThread(self.embedding_thread)
+        self.embedding_thread.started.connect(self.embedding_worker.run)
+        self.embedding_worker.progress.connect(lambda done, total: self.statusBar().showMessage(f"向量化中：{done}/{total}"))
+        self.embedding_worker.finished.connect(self._embedding_finished)
+        self.embedding_worker.failed.connect(self._embedding_failed)
+        self.embedding_worker.finished.connect(self.embedding_thread.quit)
+        self.embedding_worker.failed.connect(self.embedding_thread.quit)
+        self.embedding_thread.finished.connect(self.embedding_worker.deleteLater)
+        self.embedding_thread.finished.connect(self.embedding_thread.deleteLater)
+        self.embedding_thread.start()
+
+    def _embedding_finished(self, index) -> None:
+        self.embed_button.setEnabled(True)
+        self.vector_status_label.setText(f"向量：已完成（{index.chunk_count} 个）")
+        self.statusBar().showMessage(f"向量索引已生成：{index.chunk_count} 个代码块，维度 {index.dimensions}")
+
+    def _embedding_failed(self, message: str) -> None:
+        self.embed_button.setEnabled(True)
+        self.vector_status_label.setText("向量：失败")
+        QMessageBox.critical(self, "向量化失败", message)
+        self.statusBar().showMessage("向量化失败")
+
+    def run_semantic_search(self) -> None:
+        question = self.question_input.toPlainText().strip()
+        if not question or not self.current_version_id:
+            return
+        if not self._has_embedding_config():
+            return
+        cfg = self._embedding_config()
+        try:
+            query_vector = self.embedding_service.embed_query(question, cfg["api_key"], cfg["base_url"], cfg["model"], int(cfg["dimensions"]))
+            results = self.vector_service.search(self.current_version_id, query_vector, int(cfg["top_k"]), cfg["model"], int(cfg["dimensions"]))
+        except Exception as exc:
+            QMessageBox.warning(self, "语义检索失败", str(exc))
+            return
+        rows = self.repository.list_chunks_by_ids(self.current_version_id, [item.chunk_id for item in results])
+        scores = {item.chunk_id: item.score for item in results}
+        self.chunk_table.setRowCount(0)
+        for row in rows:
+            index = self.chunk_table.rowCount(); self.chunk_table.insertRow(index)
+            values = [row["relative_path"], row["language"], row["node_type"], row["symbol_name"] or "（未命名）", str(row["start_line"]), str(row["end_line"]), row["parse_mode"], f"{scores.get(row['chunk_id'], 0.0):.4f}"]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column == 0: item.setData(Qt.ItemDataRole.UserRole, row["absolute_path"])
+                self.chunk_table.setItem(index, column, item)
+        self.chat_history.addItem(QListWidgetItem(f"检索：{question}（返回 {len(rows)} 个代码块）"))
+        self.chat_history.scrollToBottom()
+        self.question_input.clear()
+        self.statusBar().showMessage(f"语义检索完成：返回 {len(rows)} 个结果")
 
     def on_chunk_selected(self) -> None:
         # 表格选中代码块后，打开文件并把光标定位到起始行。
@@ -578,20 +769,50 @@ class CodeLensWindow(QMainWindow):
         self.chat_history.clear()
         self.chat_history.addItem(QListWidgetItem("对话已清空。"))
 
-    def open_settings(self) -> None:
-        dialog = SettingsDialog(self.settings, self)
-        dialog.settings_saved.connect(lambda _values: self.statusBar().showMessage("模型与 API 配置已保存"))
-        dialog.exec()
+
+
+class EmbeddingWorker(QObject):
+    """后台生成当前版本向量并创建本地索引。"""
+    finished = Signal(object)
+    failed = Signal(str)
+    progress = Signal(int, int)
+
+    def __init__(self, embedding_service, vector_service, repository, version_id, chunks, config) -> None:
+        super().__init__()
+        self.embedding_service = embedding_service
+        self.vector_service = vector_service
+        self.repository = repository
+        self.version_id = version_id
+        self.chunks = chunks
+        self.config = config
+
+    def run(self) -> None:
+        try:
+            self.embedding_service.batch_size = max(1, min(int(self.config["batch_size"]), 10))
+            results = self.embedding_service.embed_chunks(
+                self.chunks, self.config["api_key"], self.config["base_url"],
+                self.config["model"], int(self.config["dimensions"]))
+            self.progress.emit(len(results), len(self.chunks))
+            index = self.vector_service.build_index(
+                self.version_id, results, self.config["model"], int(self.config["dimensions"]))
+            self.finished.emit(index)
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 # 后台导入工作对象，避免扫描大型项目时阻塞 Qt 主线程。
 class ImportWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
+    progress = Signal(str, int, int)
 
     def __init__(self, service: ProjectService, source_type: str, path: Path) -> None:
         super().__init__()
         self.service, self.source_type, self.path = service, source_type, path
+        self.service.progress = self._report_progress
+
+    def _report_progress(self, stage: str, current: int, total: int) -> None:
+        self.progress.emit(stage, current, total)
 
     def run(self) -> None:
         try:

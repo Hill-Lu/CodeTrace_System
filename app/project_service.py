@@ -17,7 +17,7 @@ from .parser_service import ParserService
 
 MAX_ZIP_FILES = 10000
 MAX_ZIP_BYTES = 512 * 1024 * 1024
-PARSER_VERSION = "ast-v3"
+PARSER_VERSION = "ast-v4"
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -51,7 +51,7 @@ class ProjectService:
                 if target.exists():
                     shutil.rmtree(target, ignore_errors=True)
                 target.mkdir(parents=True, exist_ok=True)
-                self._safe_extract(archive, target)
+                self._safe_extract(archive, target, self.progress)
                 marker.write_text(digest, encoding="ascii")
         workspace = self._project_workspace(target)
         return self._import_workspace(workspace, "zip", str(path), path.stem, project_id)
@@ -68,7 +68,7 @@ class ProjectService:
         project_id = project_id or (existing["project_id"] if existing else str(uuid4()))
         now = _now()
         if not existing: self.repository.create_project(project_id, project_name, source_type, source_path, now)
-        files, skipped = self.file_service.scan(workspace)
+        files, skipped = self.file_service.scan(workspace, lambda processed, skipped_count: self.progress("扫描文件", processed, 0) if self.progress else None)
         content_hash = f"{PARSER_VERSION}:{self.file_service.content_hash(files)}"
         old = self.repository.find_version(project_id, content_hash)
         if old and Path(old["workspace_path"]).is_dir():
@@ -81,11 +81,13 @@ class ProjectService:
         chunks, failed = [], 0
         for index, file in enumerate(files, 1):
             file.version_id = version.version_id
-            if file.parse_status == "failed": failed += 1; continue
-            try: chunks.extend(self.parser_service.parse_file(file))
-            except Exception as exc:
-                file.parse_status, file.error_message = "failed", str(exc); failed += 1
-            if self.progress: self.progress("解析代码", index, len(files))
+            if file.parse_status == "failed":
+                failed += 1
+            else:
+                try: chunks.extend(self.parser_service.parse_file(file))
+                except Exception as exc:
+                    file.parse_status, file.error_message = "failed", str(exc); failed += 1
+            if self.progress: self.progress(f"解析代码，已生成 {len(chunks)} 个代码块", index, len(files))
         self.repository.save_records(version, files, chunks)
         version.status, version.file_count, version.chunk_count = "ready", len(files), len(chunks)
         version.skipped_count, version.failed_count = skipped, failed
@@ -103,10 +105,13 @@ class ProjectService:
         return target
 
     @staticmethod
-    def _safe_extract(archive: zipfile.ZipFile, target: Path) -> None:
+    def _safe_extract(archive: zipfile.ZipFile, target: Path, progress: Callable[[str, int, int], None] | None = None) -> None:
         # 解压前检查绝对路径、父目录跳转、符号链接和目标目录越界。
         root = target.resolve()
-        for info in archive.infolist():
+        members = archive.infolist()
+        for index, info in enumerate(members, 1):
+            if progress:
+                progress("解压项目", index, len(members))
             name = info.filename.replace("\\", "/")
             path = PurePosixPath(name)
             if path.is_absolute() or ".." in path.parts: raise ValueError(f"ZIP 包含不安全路径: {name}")
@@ -121,6 +126,3 @@ class ProjectService:
             if mode == 0o120000: continue
             destination.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(info) as source, destination.open("wb") as output: shutil.copyfileobj(source, output)
-
-
-

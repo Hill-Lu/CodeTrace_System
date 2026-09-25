@@ -93,5 +93,18 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS vector_indexes (
+ index_id TEXT PRIMARY KEY, version_id TEXT NOT NULL, model TEXT NOT NULL, dimensions INTEGER NOT NULL,
+ index_path TEXT NOT NULL, chunk_count INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('building','ready','failed')),
+ error_message TEXT, created_at TEXT NOT NULL, UNIQUE(version_id, model, dimensions),
+ FOREIGN KEY(version_id) REFERENCES project_versions(version_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS embeddings (
+ embedding_id TEXT PRIMARY KEY, index_id TEXT NOT NULL, chunk_id TEXT NOT NULL, chunk_hash TEXT NOT NULL,
+ vector_row INTEGER NOT NULL, dimensions INTEGER NOT NULL, created_at TEXT NOT NULL,
+ UNIQUE(index_id, chunk_id, chunk_hash),
+ FOREIGN KEY(index_id) REFERENCES vector_indexes(index_id) ON DELETE CASCADE,
+ FOREIGN KEY(chunk_id) REFERENCES code_chunks(chunk_id) ON DELETE CASCADE
+);
 CREATE INDEX IF NOT EXISTS idx_files_version ON files(version_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_file ON code_chunks(file_id);

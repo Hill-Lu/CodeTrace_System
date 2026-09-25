@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
+from contextlib import contextmanager
 
 from .models import CodeChunk, FileRecord, ProjectVersion
 
@@ -37,6 +38,19 @@ CREATE TABLE IF NOT EXISTS messages (message_id TEXT PRIMARY KEY, conversation_i
 CREATE TABLE IF NOT EXISTS evidences (evidence_id TEXT PRIMARY KEY, message_id TEXT, chunk_id TEXT NOT NULL, label TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evidence_scores (score_id TEXT PRIMARY KEY, message_id TEXT, score REAL, level TEXT, reason TEXT);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS vector_indexes (
+ index_id TEXT PRIMARY KEY, version_id TEXT NOT NULL, model TEXT NOT NULL, dimensions INTEGER NOT NULL,
+ index_path TEXT NOT NULL, chunk_count INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('building','ready','failed')),
+ error_message TEXT, created_at TEXT NOT NULL, UNIQUE(version_id, model, dimensions),
+ FOREIGN KEY(version_id) REFERENCES project_versions(version_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS embeddings (
+ embedding_id TEXT PRIMARY KEY, index_id TEXT NOT NULL, chunk_id TEXT NOT NULL, chunk_hash TEXT NOT NULL,
+ vector_row INTEGER NOT NULL, dimensions INTEGER NOT NULL, created_at TEXT NOT NULL,
+ UNIQUE(index_id, chunk_id, chunk_hash),
+ FOREIGN KEY(index_id) REFERENCES vector_indexes(index_id) ON DELETE CASCADE,
+ FOREIGN KEY(chunk_id) REFERENCES code_chunks(chunk_id) ON DELETE CASCADE
+);
 CREATE INDEX IF NOT EXISTS idx_files_version ON files(version_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_file ON code_chunks(file_id);
 """
@@ -48,12 +62,21 @@ class Repository:
         with self.connection() as conn:
             conn.executescript(SCHEMA)
 
-    def connection(self) -> sqlite3.Connection:
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
         # 每次连接都开启外键约束，保证版本、文件和代码块不会产生孤儿记录。
+        # 使用上下文管理器确保 Windows 下数据库文件及时释放。
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def find_project(self, source_path: str, source_type: str):
         with self.connection() as conn:
@@ -92,3 +115,51 @@ class Repository:
         with self.connection() as conn:
             return conn.execute("SELECT c.*, f.relative_path, f.absolute_path, f.language FROM code_chunks c JOIN files f ON f.file_id=c.file_id WHERE f.version_id=? ORDER BY f.relative_path, c.start_line", (version_id,)).fetchall()
 
+
+
+    def create_vector_index(self, index_id: str, version_id: str, model: str, dimensions: int, index_path: str, chunk_count: int, status: str) -> None:
+        """保存当前版本的向量索引元数据。"""
+        from datetime import datetime, timezone
+        with self.connection() as conn:
+            conn.execute("DELETE FROM vector_indexes WHERE version_id=? AND model=? AND dimensions=?", (version_id, model, dimensions))
+            conn.execute("INSERT INTO vector_indexes VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)", (index_id, version_id, model, dimensions, index_path, chunk_count, status, datetime.now(timezone.utc).isoformat()))
+
+    def save_embeddings(self, index_id: str, rows: Iterable[tuple[str, str, int, int]]) -> None:
+        """保存 FAISS 行号到代码块的映射。"""
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connection() as conn:
+            conn.executemany("INSERT INTO embeddings VALUES (?, ?, ?, ?, ?, ?, ?)", [(str(__import__('uuid').uuid4()), index_id, chunk_id, chunk_hash, vector_row, dimensions, now) for chunk_id, chunk_hash, vector_row, dimensions in rows])
+
+    def mark_vector_index(self, index_id: str, status: str, error_message: str | None) -> None:
+        with self.connection() as conn:
+            conn.execute("UPDATE vector_indexes SET status=?, error_message=? WHERE index_id=?", (status, error_message, index_id))
+
+    def find_ready_vector_index(self, version_id: str, model: str = "text-embedding-v4", dimensions: int = 1024):
+        with self.connection() as conn:
+            return conn.execute("SELECT * FROM vector_indexes WHERE version_id=? AND model=? AND dimensions=? AND status='ready' ORDER BY created_at DESC LIMIT 1", (version_id, model, dimensions)).fetchone()
+
+    def embedding_by_row(self, index_id: str, vector_row: int):
+        with self.connection() as conn:
+            return conn.execute("SELECT * FROM embeddings WHERE index_id=? AND vector_row=?", (index_id, vector_row)).fetchone()
+
+
+    def list_chunks_by_ids(self, version_id: str, chunk_ids: list[str]):
+        """按检索结果顺序之外的安全集合查询代码块详情。"""
+        if not chunk_ids:
+            return []
+        placeholders = ",".join("?" for _ in chunk_ids)
+        params = [version_id, *chunk_ids]
+        with self.connection() as conn:
+            rows = conn.execute(f"SELECT c.*, f.relative_path, f.absolute_path, f.language FROM code_chunks c JOIN files f ON f.file_id=c.file_id WHERE f.version_id=? AND c.chunk_id IN ({placeholders})", params).fetchall()
+        order = {chunk_id: index for index, chunk_id in enumerate(chunk_ids)}
+        return sorted(rows, key=lambda row: order.get(row["chunk_id"], len(order)))
+
+
+    def project_id_for_version(self, version_id: str) -> str:
+        """返回版本所属项目，用于隔离不同项目的本地索引目录。"""
+        with self.connection() as conn:
+            row = conn.execute("SELECT project_id FROM project_versions WHERE version_id=?", (version_id,)).fetchone()
+        if not row:
+            raise ValueError("找不到项目版本")
+        return str(row["project_id"])

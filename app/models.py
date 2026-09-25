@@ -66,3 +66,34 @@ class ProjectVersion:
     def root(self) -> Path:
         """返回该版本对应的可读取工作区目录。"""
         return Path(self.workspace_path)
+
+
+@dataclass
+class EmbeddingResult:
+    """一个代码块对应的向量及其版本校验信息。"""
+    chunk_id: str
+    chunk_hash: str
+    vector: list[float]
+    model: str
+    dimensions: int
+
+
+@dataclass
+class VectorIndex:
+    """当前项目版本的本地向量索引记录。"""
+    index_id: str
+    version_id: str
+    model: str
+    dimensions: int
+    index_path: str
+    chunk_count: int
+    status: str
+    error_message: str | None = None
+
+
+@dataclass
+class SearchResult:
+    """一次语义检索命中的代码块及相似度。"""
+    chunk_id: str
+    score: float
+    vector_row: int
