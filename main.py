@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from PySide6.QtCore import Qt, QSettings, Signal, QThread, QObject, QRect, QSize, QTimer
-from PySide6.QtGui import QAction, QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QPainter, QTextCursor
+from PySide6.QtGui import QAction, QColor, QFont, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -43,6 +43,7 @@ from app.embedding_service import EmbeddingService
 from app.chat_service import ChatService, build_evidence_context, evidence_level
 from app.vector_service import VectorService
 from ui.chat_panel import ChatPanel
+from ui.code_highlighter import CodeHighlighter, language_for_path
 from ui.settings_dialog import SettingsDialog
 
 
@@ -121,31 +122,6 @@ class CodeEditor(QPlainTextEdit):
             bottom = top + int(self.blockBoundingRect(block).height())
             block_number += 1
 
-
-
-class CodeHighlighter(QSyntaxHighlighter):
-    """A deliberately small highlighter for the initial code preview."""
-
-    def highlightBlock(self, text: str) -> None:  # noqa: N802 - Qt API name
-        keywords = {
-            "class", "def", "function", "return", "import", "from", "public",
-            "private", "protected", "static", "void", "new", "if", "else", "for",
-            "while", "try", "catch", "const", "let", "var", "async", "await",
-        }
-        fmt = QTextCharFormat()
-        fmt.setForeground(QColor("#569CD6"))
-        for word in keywords:
-            start = 0
-            while True:
-                index = text.find(word, start)
-                if index < 0:
-                    break
-                before = text[index - 1] if index else " "
-                after_index = index + len(word)
-                after = text[after_index] if after_index < len(text) else " "
-                if not (before.isalnum() or before == "_") and not (after.isalnum() or after == "_"):
-                    self.setFormat(index, len(word), fmt)
-                start = after_index
 
 
 class CodeLensWindow(QMainWindow):
@@ -325,7 +301,7 @@ class CodeLensWindow(QMainWindow):
         self.code_view.setFont(QFont("Consolas", 10))
         self.code_view.setMinimumHeight(120)
         self.code_view.update_line_number_width(0)
-        CodeHighlighter(self.code_view.document())
+        self.highlighter = CodeHighlighter(self.code_view.document())
 
         self.chunk_table = QTableWidget(0, 8)
         self.chunk_table.setMinimumHeight(0)
@@ -1005,6 +981,8 @@ class CodeLensWindow(QMainWindow):
             return
         self.file_title.setText(path.name)
         self.location_label.setText(self._display_path(path))
+        # 切换文件时同步高亮语言，避免用上一种语言的规则渲染当前源码。
+        self.highlighter.set_language(language_for_path(path))
         self.code_view.setPlainText(content)
         self.statusBar().showMessage(f"已打开：{self._display_path(path)}")
 
