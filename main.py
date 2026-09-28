@@ -25,7 +25,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QPlainTextEdit,
-    QProgressBar,
     QSplitter,
     QStatusBar,
     QTableWidget,
@@ -44,7 +43,9 @@ from app.chat_service import ChatService, build_evidence_context, evidence_level
 from app.vector_service import VectorService
 from ui.chat_panel import ChatPanel
 from ui.code_highlighter import CodeHighlighter, language_for_path
+from ui.failed_files_dialog import FailedFilesDialog
 from ui.settings_dialog import SettingsDialog
+from ui.task_progress import ProgressPanel, TaskCancelled
 
 
 SUPPORTED_SUFFIXES = {
@@ -148,6 +149,10 @@ class CodeLensWindow(QMainWindow):
         self.project_display_name = ""
         # 记录每个工作区被手动调整或隐藏前的宽度，重新显示时按原宽度还原。
         self._panel_widths: dict[int, int] = {}
+        self._failed_version_id: str | None = None
+        self._active_task: str | None = None
+        self.import_thread: QThread | None = None
+        self.import_worker: ImportWorker | None = None
         self.setWindowTitle("基于 AST 分块的多语言代码语义检索与可追溯问答系统")
         self.resize(1440, 900)
         self.setMinimumSize(1080, 680)
@@ -155,12 +160,6 @@ class CodeLensWindow(QMainWindow):
         self._build_ui()
         self._apply_style()
         self._restore_layout()
-        self.import_progress = QProgressBar(self)
-        self.import_progress.setRange(0, 0)
-        self.import_progress.setFixedWidth(230)
-        self.import_progress.setTextVisible(False)
-        self.import_progress.hide()
-        self.statusBar().addPermanentWidget(self.import_progress)
         self.statusBar().showMessage("请选择一个项目目录开始")
         QTimer.singleShot(0, self.maybe_show_embedding_wizard)
 
@@ -240,6 +239,12 @@ class CodeLensWindow(QMainWindow):
         self.main_splitter.setSizes(list(self.DEFAULT_PANEL_SIZES))
         self.main_splitter.splitterMoved.connect(self._on_splitter_moved)
         root.addWidget(self.main_splitter, 1)
+
+        # 任务进度面板横跨三栏下方，导入和向量化共用同一个面板。
+        self.progress_panel = ProgressPanel()
+        self.progress_panel.cancel_requested.connect(self.cancel_current_task)
+        self.progress_panel.details_requested.connect(self.show_failed_files_for_current)
+        root.addWidget(self.progress_panel)
         self.setCentralWidget(central)
 
     def _build_project_panel(self) -> QWidget:
@@ -431,6 +436,11 @@ class CodeLensWindow(QMainWindow):
             QTableWidget::item { padding: 3px 6px; }
             QTableWidget::item:selected { background: #E7F0FF; color: #1456B8; }
             QHeaderView::section { background: #F1F5F9; color: #46556B; border: none; border-right: 1px solid #E2E8F0; border-bottom: 1px solid #E2E8F0; padding: 6px 8px; }
+            #progressPanel { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 10px; }
+            #progressPanel QLabel { background: transparent; }
+            #progressTitle { font-weight: 600; color: #17365D; }
+            #taskBar { background: #E2E8F0; border: none; border-radius: 3px; }
+            #taskBar::chunk { background: #2563EB; border-radius: 3px; }
             #fieldError { color: #B91C1C; }
         """)
 
@@ -537,8 +547,9 @@ class CodeLensWindow(QMainWindow):
 
     def _start_import(self, source_type: str, path: Path) -> None:
         # 导入放在后台线程中执行，避免扫描大型项目时冻结界面。
-        self.import_progress.show()
-        self.import_progress.setRange(0, 0)
+        titles = {"zip": "正在导入 ZIP 项目", "rescan": "正在重新扫描当前版本"}
+        self._active_task = "import"
+        self.progress_panel.start(titles.get(source_type, "正在导入项目目录"))
         self.statusBar().showMessage("准备导入项目…")
         self.import_thread = QThread(self)
         self.import_worker = ImportWorker(self.project_service, source_type, path)
@@ -547,24 +558,23 @@ class CodeLensWindow(QMainWindow):
         self.import_worker.finished.connect(self._import_finished)
         self.import_worker.progress.connect(self._import_progress)
         self.import_worker.failed.connect(self._import_failed)
+        self.import_worker.cancelled.connect(self._import_cancelled)
         self.import_worker.finished.connect(self.import_thread.quit)
         self.import_worker.failed.connect(self.import_thread.quit)
+        self.import_worker.cancelled.connect(self.import_thread.quit)
         self.import_thread.finished.connect(self.import_worker.deleteLater)
         self.import_thread.finished.connect(self.import_thread.deleteLater)
         self.import_thread.start()
 
     def _import_progress(self, stage: str, current: int, total: int) -> None:
-        """在主线程更新导入进度条和状态文字。"""
-        if total > 0:
-            self.import_progress.setRange(0, total)
-            self.import_progress.setValue(min(current, total))
-            self.statusBar().showMessage(f"{stage}：{current}/{total}")
-        else:
-            self.import_progress.setRange(0, 0)
-            self.statusBar().showMessage(f"{stage}：已处理 {current} 个文件")
+        """在主线程更新进度面板和状态文字。"""
+        self.progress_panel.update_progress(stage, current, total)
+        self.statusBar().showMessage(
+            f"{stage}：{current}/{total}" if total > 0 else f"{stage}：已处理 {current} 个文件"
+        )
 
     def _import_finished(self, version) -> None:
-        self.import_progress.hide()
+        self._active_task = None
         # 导入完成后刷新项目树、版本标签和 SQLite 中的代码块列表。
         self.current_version_id = version.version_id
         self.current_project_id = version.project_id
@@ -576,13 +586,48 @@ class CodeLensWindow(QMainWindow):
         self.refresh_vector_status()
         status = f"导入完成：{version.file_count} 个文件，{version.chunk_count} 个代码块，跳过 {version.skipped_count} 个，失败 {version.failed_count} 个"
         self.statusBar().showMessage(status)
-        if version.failed_count:
-            self.show_failed_files(version.version_id)
+        # 失败文件不再弹窗打断流程，改为在进度面板上给出入口。
+        self._failed_version_id = version.version_id if version.failed_count else None
+        self.progress_panel.finish(status, failed_count=version.failed_count)
 
     def _import_failed(self, message: str) -> None:
-        self.import_progress.hide()
+        self._active_task = None
+        self.progress_panel.fail(f"导入失败：{message}")
         QMessageBox.critical(self, "导入失败", message)
         self.statusBar().showMessage("项目导入失败")
+
+    def _import_cancelled(self, message: str) -> None:
+        self._active_task = None
+        removed = self._discard_unfinished_versions()
+        detail = f"，已清理 {removed} 条未完成的版本记录" if removed else ""
+        self.progress_panel.cancel_done(f"{message}{detail}")
+        self.statusBar().showMessage("导入已取消")
+
+    def _discard_unfinished_versions(self) -> int:
+        """删除取消导入时留下的 scanning 版本，避免下次导入复用到空版本。"""
+        with self.repository.connection() as conn:
+            rows = conn.execute("SELECT version_id FROM project_versions WHERE status='scanning'").fetchall()
+            for row in rows:
+                conn.execute("DELETE FROM project_versions WHERE version_id=?", (row["version_id"],))
+        return len(rows)
+
+    def cancel_current_task(self) -> None:
+        """取消正在进行的导入或向量化任务。"""
+        if self._active_task == "import" and self.import_worker is not None:
+            self.import_worker.cancel()
+            message = "正在取消导入…"
+        elif self._active_task == "embedding" and self.embedding_worker is not None:
+            self.embedding_worker.cancel()
+            message = "正在取消向量化…"
+        else:
+            return
+        self.progress_panel.cancel_button.setEnabled(False)
+        self.statusBar().showMessage(message)
+
+    def show_failed_files_for_current(self) -> None:
+        version_id = self._failed_version_id or self.current_version_id
+        if version_id:
+            self.show_failed_files(version_id)
 
     def _populate_version_selector(self, project_id: str, selected_version_id: str) -> None:
         """展示一个项目的所有版本，避免重新导入后旧版本不可访问。"""
@@ -633,12 +678,9 @@ class CodeLensWindow(QMainWindow):
     def show_failed_files(self, version_id: str) -> None:
         failed = self.repository.list_failed_files(version_id)
         if not failed:
+            QMessageBox.information(self, "解析失败文件", "当前版本没有解析失败的文件。")
             return
-        preview = "\n".join(
-            f"{row['relative_path']}：{row['error_message'] or '解析失败'}" for row in failed[:10]
-        )
-        suffix = "\n…仅显示前 10 项" if len(failed) > 10 else ""
-        QMessageBox.warning(self, "部分文件未成功解析", preview + suffix)
+        FailedFilesDialog(failed, self).exec()
 
     def populate_chunks(self, version_id: str) -> None:
         rows = self.repository.list_chunks(version_id)
@@ -743,29 +785,49 @@ class CodeLensWindow(QMainWindow):
             return
         self.vector_status_label.setText("向量：生成中")
         self.embed_button.setEnabled(False)
+        self._active_task = "embedding"
+        self.progress_panel.start("正在生成当前版本向量")
         self.embedding_thread = QThread(self)
         self.embedding_worker = EmbeddingWorker(self.embedding_service, self.vector_service, self.repository, self.current_version_id, chunks, cfg)
         self.embedding_worker.moveToThread(self.embedding_thread)
         self.embedding_thread.started.connect(self.embedding_worker.run)
-        self.embedding_worker.progress.connect(lambda done, total: self.statusBar().showMessage(f"向量化中：{done}/{total}"))
+        self.embedding_worker.progress.connect(self._embedding_progress)
         self.embedding_worker.finished.connect(self._embedding_finished)
         self.embedding_worker.failed.connect(self._embedding_failed)
+        self.embedding_worker.cancelled.connect(self._embedding_cancelled)
         self.embedding_worker.finished.connect(self.embedding_thread.quit)
         self.embedding_worker.failed.connect(self.embedding_thread.quit)
+        self.embedding_worker.cancelled.connect(self.embedding_thread.quit)
         self.embedding_thread.finished.connect(self.embedding_worker.deleteLater)
         self.embedding_thread.finished.connect(self.embedding_thread.deleteLater)
         self.embedding_thread.start()
 
+    def _embedding_progress(self, done: int, total: int) -> None:
+        self.progress_panel.update_progress("向量化代码块", done, total)
+        self.statusBar().showMessage(f"向量化中：{done}/{total}")
+
     def _embedding_finished(self, index) -> None:
+        self._active_task = None
         self.embed_button.setEnabled(True)
         self.vector_status_label.setText(f"向量：已完成（{index.chunk_count} 个）")
-        self.statusBar().showMessage(f"向量索引已生成：{index.chunk_count} 个代码块，维度 {index.dimensions}")
+        message = f"向量索引已生成：{index.chunk_count} 个代码块，维度 {index.dimensions}"
+        self.statusBar().showMessage(message)
+        self.progress_panel.finish(message)
 
     def _embedding_failed(self, message: str) -> None:
+        self._active_task = None
         self.embed_button.setEnabled(True)
         self.vector_status_label.setText("向量：失败")
+        self.progress_panel.fail(f"向量化失败：{message}")
         QMessageBox.critical(self, "向量化失败", message)
         self.statusBar().showMessage("向量化失败")
+
+    def _embedding_cancelled(self, message: str) -> None:
+        self._active_task = None
+        self.embed_button.setEnabled(True)
+        self.vector_status_label.setText("向量：未生成")
+        self.progress_panel.cancel_done(message)
+        self.statusBar().showMessage("向量化已取消")
 
     def run_semantic_search(self) -> None:
         question = self.chat_panel.question_text()
@@ -1136,6 +1198,7 @@ class EmbeddingWorker(QObject):
     """后台生成当前版本向量并创建本地索引。"""
     finished = Signal(object)
     failed = Signal(str)
+    cancelled = Signal(str)
     progress = Signal(int, int)
 
     def __init__(self, embedding_service, vector_service, repository, version_id, chunks, config) -> None:
@@ -1146,14 +1209,29 @@ class EmbeddingWorker(QObject):
         self.version_id = version_id
         self.chunks = chunks
         self.config = config
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """由主线程调用，在下一批向量化开始前中断任务。"""
+        self._cancelled = True
 
     def run(self) -> None:
         try:
-            self.embedding_service.batch_size = max(1, min(int(self.config["batch_size"]), 10))
-            results = self.embedding_service.embed_chunks(
-                self.chunks, self.config["api_key"], self.config["base_url"],
-                self.config["model"], int(self.config["dimensions"]))
-            self.progress.emit(len(results), len(self.chunks))
+            batch_size = max(1, min(int(self.config["batch_size"]), 10))
+            self.embedding_service.batch_size = batch_size
+            total = len(self.chunks)
+            results = []
+            # 自己按批驱动，才能在批与批之间检查取消状态；
+            # 索引只在全部完成后才建立，取消不会留下半成品索引。
+            for start in range(0, total, batch_size):
+                if self._cancelled:
+                    self.cancelled.emit(f"已取消向量化，中断时已完成 {len(results)}/{total} 个代码块")
+                    return
+                batch = self.chunks[start:start + batch_size]
+                results.extend(self.embedding_service.embed_chunks(
+                    batch, self.config["api_key"], self.config["base_url"],
+                    self.config["model"], int(self.config["dimensions"])))
+                self.progress.emit(min(start + batch_size, total), total)
             index = self.vector_service.build_index(
                 self.version_id, results, self.config["model"], int(self.config["dimensions"]))
             self.finished.emit(index)
@@ -1165,14 +1243,24 @@ class EmbeddingWorker(QObject):
 class ImportWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
+    cancelled = Signal(str)
     progress = Signal(str, int, int)
 
     def __init__(self, service: ProjectService, source_type: str, path: Path) -> None:
         super().__init__()
         self.service, self.source_type, self.path = service, source_type, path
+        self._cancelled = False
         self.service.progress = self._report_progress
 
+    def cancel(self) -> None:
+        """由主线程调用，在下一次进度回调时中断导入。"""
+        self._cancelled = True
+
     def _report_progress(self, stage: str, current: int, total: int) -> None:
+        # ProjectService 在解压、扫描和逐文件解析的循环里都会回调进度，
+        # 在这里抛异常即可中断导入；此时版本记录尚未写入文件与代码块。
+        if self._cancelled:
+            raise TaskCancelled("已取消导入")
         self.progress.emit(stage, current, total)
 
     def run(self) -> None:
@@ -1184,6 +1272,8 @@ class ImportWorker(QObject):
             else:
                 version = self.service.import_directory(self.path)
             self.finished.emit(version)
+        except TaskCancelled as exc:
+            self.cancelled.emit(str(exc))
         except Exception as exc:
             self.failed.emit(str(exc))
 
