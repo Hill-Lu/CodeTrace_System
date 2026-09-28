@@ -16,14 +16,10 @@ from PySide6.QtGui import QAction, QColor, QFont, QSyntaxHighlighter, QTextCharF
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
-    QDialogButtonBox,
     QComboBox,
     QFileDialog,
-    QFormLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -34,7 +30,6 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QHeaderView,
-    QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -47,6 +42,7 @@ from app.embedding_service import EmbeddingService
 from app.chat_service import ChatService, build_evidence_context, evidence_level
 from app.vector_service import VectorService
 from ui.chat_panel import ChatPanel
+from ui.settings_dialog import SettingsDialog
 
 
 SUPPORTED_SUFFIXES = {
@@ -149,87 +145,6 @@ class CodeHighlighter(QSyntaxHighlighter):
                 if not (before.isalnum() or before == "_") and not (after.isalnum() or after == "_"):
                     self.setFormat(index, len(word), fmt)
                 start = after_index
-
-
-class SettingsDialog(QDialog):
-    settings_saved = Signal(dict)
-
-    def __init__(self, settings: QSettings, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.settings = settings
-        self.setWindowTitle("模型与 API 设置")
-        self.setMinimumWidth(520)
-
-        form = QFormLayout()
-        self.chat_url = QLineEdit(settings.value("chat/url", ""))
-        self.chat_model = QLineEdit(settings.value("chat/model", ""))
-        self.chat_key = QLineEdit(settings.value("chat/key", ""))
-        self.chat_key.setEchoMode(QLineEdit.EchoMode.Password)
-        workspace_value = settings.value("embedding/workspace_id", "").strip()
-        default_url = settings.value("embedding/url", "") or (f"https://{workspace_value}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1" if workspace_value else "https://dashscope.aliyuncs.com/compatible-mode/v1")
-        self.embedding_url = QLineEdit(default_url)
-        self.embedding_model = QLineEdit(settings.value("embedding/model", "text-embedding-v4"))
-        self.embedding_key = QLineEdit(settings.value("embedding/key", ""))
-        self.embedding_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.embedding_workspace = QLineEdit(settings.value("embedding/workspace_id", ""))
-        self.embedding_dimensions = QLineEdit(settings.value("embedding/dimensions", "1024"))
-        self.embedding_batch_size = QLineEdit(settings.value("embedding/batch_size", "10"))
-        self.embedding_top_k = QLineEdit(settings.value("embedding/top_k", "8"))
-        form.addRow("Chat API 地址", self.chat_url)
-        form.addRow("Chat 模型", self.chat_model)
-        form.addRow("Chat API 密钥", self.chat_key)
-        form.addRow("百炼 WorkspaceId", self.embedding_workspace)
-        form.addRow("Embedding API 地址", self.embedding_url)
-        form.addRow("Embedding 模型", self.embedding_model)
-        form.addRow("Embedding API 密钥", self.embedding_key)
-        form.addRow("向量维度", self.embedding_dimensions)
-        form.addRow("批大小（最多 10）", self.embedding_batch_size)
-        form.addRow("检索返回数", self.embedding_top_k)
-
-        note = QLabel("密钥只保存到本机配置，不写入项目代码。")
-        note.setObjectName("mutedLabel")
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self.save)
-        buttons.rejected.connect(self.reject)
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("配置 Embedding 与 Chat 模型后，可进行代码检索和带引用的问答。"))
-        layout.addLayout(form)
-        layout.addWidget(note)
-        skip = QPushButton("稍后配置")
-        skip.clicked.connect(self.skip)
-        layout.addWidget(skip)
-        layout.addWidget(buttons)
-
-    def save(self) -> None:
-        embedding_url = self.embedding_url.text().strip()
-        if not embedding_url:
-            workspace = self.embedding_workspace.text().strip()
-            embedding_url = (f"https://{workspace}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
-                             if workspace else "https://dashscope.aliyuncs.com/compatible-mode/v1")
-        values = {
-            "chat/url": self.chat_url.text().strip(),
-            "chat/model": self.chat_model.text().strip(),
-            "chat/key": self.chat_key.text(),
-            "embedding/workspace_id": self.embedding_workspace.text().strip(),
-            "embedding/url": embedding_url,
-            "embedding/model": self.embedding_model.text().strip(),
-            "embedding/key": self.embedding_key.text(),
-            "embedding/dimensions": self.embedding_dimensions.text().strip() or "1024",
-            "embedding/batch_size": self.embedding_batch_size.text().strip() or "10",
-            "embedding/top_k": self.embedding_top_k.text().strip() or "8",
-            "embedding/wizard_seen": "true",
-        }
-        for key, value in values.items():
-            self.settings.setValue(key, value)
-        self.settings.sync()
-        self.settings_saved.emit(values)
-        self.accept()
-
-    def skip(self) -> None:
-        """记录用户暂时跳过配置，后续在需要向量化时再次提示。"""
-        self.settings.setValue("embedding/wizard_seen", "true")
-        self.settings.sync()
-        self.reject()
 
 
 class CodeLensWindow(QMainWindow):
@@ -503,6 +418,13 @@ class CodeLensWindow(QMainWindow):
             #evidenceBar, #busyBar { background: #E2E8F0; border: none; border-radius: 2px; }
             #evidenceBar::chunk { background: #6EA0E8; border-radius: 2px; }
             #busyBar::chunk { background: #2563EB; border-radius: 2px; }
+            QDialog { background: #F4F7FB; }
+            QGroupBox { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 10px; margin-top: 14px; padding: 14px 12px 10px 12px; }
+            QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 14px; padding: 0 5px; color: #17365D; font-weight: 600; }
+            QGroupBox QLabel { background: transparent; }
+            QLineEdit { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 7px; padding: 6px 8px; }
+            QLineEdit:focus { border-color: #2563EB; }
+            #fieldError { color: #B91C1C; }
         """)
 
     def toggle_panel(self, index: int, visible: bool) -> None:
