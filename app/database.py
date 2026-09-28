@@ -163,3 +163,68 @@ class Repository:
         if not row:
             raise ValueError("找不到项目版本")
         return str(row["project_id"])
+
+    def version_details(self, version_id: str):
+        """返回带项目名称的版本记录，供版本切换和问答记录使用。"""
+        with self.connection() as conn:
+            return conn.execute(
+                "SELECT pv.*, p.name AS project_name FROM project_versions pv "
+                "JOIN projects p ON p.project_id=pv.project_id WHERE pv.version_id=?",
+                (version_id,),
+            ).fetchone()
+
+    def list_versions(self, project_id: str):
+        with self.connection() as conn:
+            return conn.execute(
+                "SELECT * FROM project_versions WHERE project_id=? "
+                "ORDER BY version_number DESC",
+                (project_id,),
+            ).fetchall()
+
+    def list_failed_files(self, version_id: str):
+        with self.connection() as conn:
+            return conn.execute(
+                "SELECT relative_path, error_message FROM files "
+                "WHERE version_id=? AND parse_status='failed' ORDER BY relative_path",
+                (version_id,),
+            ).fetchall()
+
+    def version_counts(self, version_id: str) -> tuple[int, int, int]:
+        """返回已有版本的文件、代码块和失败文件数量。"""
+        with self.connection() as conn:
+            files = int(conn.execute("SELECT COUNT(*) AS n FROM files WHERE version_id=?", (version_id,)).fetchone()["n"])
+            chunks = int(conn.execute("SELECT COUNT(*) AS n FROM code_chunks c JOIN files f ON f.file_id=c.file_id WHERE f.version_id=?", (version_id,)).fetchone()["n"])
+            failed = int(conn.execute("SELECT COUNT(*) AS n FROM files WHERE version_id=? AND parse_status='failed'", (version_id,)).fetchone()["n"])
+        return files, chunks, failed
+
+    def create_conversation(self, conversation_id: str, project_id: str, created_at: str) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                "INSERT INTO conversations (conversation_id, project_id, created_at) VALUES (?, ?, ?)",
+                (conversation_id, project_id, created_at),
+            )
+
+    def save_message(self, message_id: str, conversation_id: str, role: str, content: str, created_at: str) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                "INSERT INTO messages (message_id, conversation_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                (message_id, conversation_id, role, content, created_at),
+            )
+
+    def save_evidences(self, evidences: Iterable[tuple[str, str, str, str]]) -> None:
+        """保存 answer message 对应的 (evidence_id, message_id, chunk_id, label)。"""
+        rows = list(evidences)
+        if not rows:
+            return
+        with self.connection() as conn:
+            conn.executemany(
+                "INSERT INTO evidences (evidence_id, message_id, chunk_id, label) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+
+    def save_evidence_score(self, score_id: str, message_id: str, score: float, level: str, reason: str) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                "INSERT INTO evidence_scores (score_id, message_id, score, level, reason) VALUES (?, ?, ?, ?, ?)",
+                (score_id, message_id, score, level, reason),
+            )
