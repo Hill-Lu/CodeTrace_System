@@ -72,7 +72,10 @@ class ProjectService:
         content_hash = f"{PARSER_VERSION}:{self.file_service.content_hash(files)}"
         old = self.repository.find_version(project_id, content_hash)
         if old and Path(old["workspace_path"]).is_dir():
-            return self._version_from_row(old, True)
+            version = self._version_from_row(old, True)
+            version.file_count, version.chunk_count, version.failed_count = self.repository.version_counts(version.version_id)
+            version.skipped_count = skipped
+            return version
         if old:
             with self.repository.connection() as conn:
                 conn.execute("DELETE FROM project_versions WHERE version_id=?", (old["version_id"],))
