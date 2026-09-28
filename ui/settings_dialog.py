@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .icons import icon
+
 
 # text-embedding-v4 官方支持的向量维度。
 DIMENSION_CHOICES = (64, 128, 256, 512, 768, 1024, 1536, 2048)
@@ -169,6 +171,7 @@ class SettingsDialog(QDialog):
         save_button = self.buttons.button(QDialogButtonBox.StandardButton.Save)
         if save_button is not None:
             save_button.setText("保存配置")
+            save_button.setIcon(icon("check", "#FFFFFF", 15))
         cancel_button = self.buttons.button(QDialogButtonBox.StandardButton.Cancel)
         if cancel_button is not None:
             cancel_button.setText("取消")
@@ -256,6 +259,7 @@ class SettingsDialog(QDialog):
         layout.setSpacing(8)
         button = QPushButton("测试连接")
         button.setObjectName("ghostButton")
+        button.setIcon(icon("sparkle", "#46566E", 15))
         button.clicked.connect(lambda: self.run_connection_test(kind))
         layout.addWidget(button)
         result = QLabel("")

@@ -1,0 +1,133 @@
+"""界面图标：用 QPainter 直接绘制矢量小图标。
+
+不依赖 emoji 或第三方图标库，颜色和尺寸都跟随主题，因此在任何 Windows
+环境下渲染结果一致。设计网格为 24x24，线条风格统一。
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+
+
+def _pixmap(name: str, color: str, size: int) -> QPixmap:
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color))
+    pen.setWidthF(max(1.4, size * 0.095))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    scale = size / 24.0
+
+    def point(x: float, y: float) -> QPointF:
+        return QPointF(x * scale, y * scale)
+
+    if name == "folder":
+        painter.drawRoundedRect(_rect(painter, 3, 8, 18, 12, scale), 2 * scale, 2 * scale)
+        painter.drawRoundedRect(_rect(painter, 3, 5, 8, 5, scale), 1.5 * scale, 1.5 * scale)
+    elif name == "archive":
+        painter.drawRoundedRect(_rect(painter, 4, 4, 16, 16, scale), 2.5 * scale, 2.5 * scale)
+        painter.drawLine(point(12, 4), point(12, 9))
+        painter.drawLine(point(9.5, 12), point(14.5, 12))
+        painter.drawLine(point(9.5, 15.5), point(14.5, 15.5))
+    elif name == "refresh":
+        painter.drawArc(_rect(painter, 4.5, 4.5, 15, 15, scale), 60 * 16, 250 * 16)
+        path = QPainterPath(point(18.5, 8.5))
+        path.lineTo(point(18.5, 3.5))
+        path.lineTo(point(13.5, 5.5))
+        painter.drawPath(path)
+    elif name == "bolt":
+        path = QPainterPath(point(13.5, 2.5))
+        for x, y in ((6.5, 13.5), (11, 13.5), (10.5, 21.5), (17.5, 10.5), (13, 10.5)):
+            path.lineTo(point(x, y))
+        path.closeSubpath()
+        painter.setBrush(QColor(color))
+        painter.drawPath(path)
+    elif name == "search":
+        painter.drawEllipse(point(10.5, 10.5), 6 * scale, 6 * scale)
+        painter.drawLine(point(15, 15), point(20.5, 20.5))
+    elif name == "chat":
+        painter.drawRoundedRect(_rect(painter, 3, 4.5, 18, 12.5, scale), 3 * scale, 3 * scale)
+        path = QPainterPath(point(8, 17))
+        path.lineTo(point(8, 21.5))
+        path.lineTo(point(12.5, 17))
+        painter.drawPath(path)
+    elif name == "trash":
+        painter.drawLine(point(3.5, 6.5), point(20.5, 6.5))
+        painter.drawPolyline([point(9, 6.5), point(9, 4), point(15, 4), point(15, 6.5)])
+        painter.drawRoundedRect(_rect(painter, 6, 6.5, 12, 13.5, scale), 2.5 * scale, 2.5 * scale)
+        painter.drawLine(point(10, 10), point(10, 16.5))
+        painter.drawLine(point(14, 10), point(14, 16.5))
+    elif name == "close":
+        painter.drawLine(point(6.5, 6.5), point(17.5, 17.5))
+        painter.drawLine(point(17.5, 6.5), point(6.5, 17.5))
+    elif name == "check":
+        painter.drawPolyline([point(5, 12.5), point(10, 17.5), point(19, 7)])
+    elif name == "sparkle":
+        path = QPainterPath(point(12, 3))
+        path.lineTo(point(14.2, 9.8))
+        path.lineTo(point(21, 12))
+        path.lineTo(point(14.2, 14.2))
+        path.lineTo(point(12, 21))
+        path.lineTo(point(9.8, 14.2))
+        path.lineTo(point(3, 12))
+        path.lineTo(point(9.8, 9.8))
+        path.closeSubpath()
+        painter.setBrush(QColor(color))
+        painter.drawPath(path)
+    elif name == "layers":
+        painter.drawPolyline([point(12, 3), point(20.5, 7.5), point(12, 12), point(3.5, 7.5), point(12, 3)])
+        painter.drawPolyline([point(3.5, 12), point(12, 16.5), point(20.5, 12)])
+        painter.drawPolyline([point(3.5, 16.5), point(12, 21), point(20.5, 16.5)])
+    painter.end()
+    return pixmap
+
+
+def _rect(painter: QPainter, x: float, y: float, width: float, height: float, scale: float):
+    from PySide6.QtCore import QRectF
+
+    return QRectF(x * scale, y * scale, width * scale, height * scale)
+
+
+def icon(name: str, color: str = "#475569", size: int = 16) -> QIcon:
+    """按名称生成图标；未知名称返回空图标而不抛异常。"""
+    return QIcon(_pixmap(name, color, size))
+
+
+def logo_pixmap(size: int = 40, start: str = "#2563EB", end: str = "#7C3AED") -> QPixmap:
+    """应用徽标：渐变圆角方块 + 白色代码括号。"""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    gradient = QLinearGradient(0, 0, size, size)
+    gradient.setColorAt(0.0, QColor(start))
+    gradient.setColorAt(1.0, QColor(end))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(gradient)
+    painter.drawRoundedRect(0, 0, size, size, size * 0.28, size * 0.28)
+
+    pen = QPen(QColor("#FFFFFF"))
+    pen.setWidthF(max(1.6, size * 0.085))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    scale = size / 24.0
+    painter.drawPolyline([
+        QPointF(9.5 * scale, 7.5 * scale),
+        QPointF(5 * scale, 12 * scale),
+        QPointF(9.5 * scale, 16.5 * scale),
+    ])
+    painter.drawPolyline([
+        QPointF(14.5 * scale, 7.5 * scale),
+        QPointF(19 * scale, 12 * scale),
+        QPointF(14.5 * scale, 16.5 * scale),
+    ])
+    painter.end()
+    return pixmap

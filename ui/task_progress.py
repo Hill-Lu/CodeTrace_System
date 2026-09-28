@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .icons import icon
+
 
 class TaskCancelled(Exception):
     """在进度回调里抛出它来中断可取消的后台任务。"""
@@ -41,6 +43,10 @@ class ProgressPanel(QWidget):
 
         row = QHBoxLayout()
         row.setSpacing(9)
+        badge = QLabel()
+        badge.setPixmap(icon("bolt", "#2563EB", 15).pixmap(15, 15))
+        badge.setFixedSize(15, 15)
+        row.addWidget(badge)
         self.title_label = QLabel("")
         self.title_label.setObjectName("progressTitle")
         row.addWidget(self.title_label)

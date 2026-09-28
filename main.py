@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -44,14 +45,35 @@ from app.vector_service import VectorService
 from ui.chat_panel import ChatPanel
 from ui.code_highlighter import CodeHighlighter, language_for_path
 from ui.failed_files_dialog import FailedFilesDialog
+from ui.app_header import AppHeader
+from ui.icons import icon
 from ui.settings_dialog import SettingsDialog
 from ui.task_progress import ProgressPanel, TaskCancelled
+from ui.theme import ACCENT, APP_STYLESHEET
 
 
 SUPPORTED_SUFFIXES = {
     ".py", ".java", ".js", ".ts", ".tsx", ".jsx", ".c", ".h", ".cpp", ".hpp",
     ".cs", ".go", ".rs", ".kt", ".kts", ".json", ".yaml", ".yml", ".md",
 }
+
+
+def section_heading(text: str, icon_name: str) -> QWidget:
+    """带小图标的区块标题，用于各面板顶部。"""
+    holder = QWidget()
+    holder.setObjectName("sectionHeading")
+    layout = QHBoxLayout(holder)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(7)
+    badge = QLabel()
+    badge.setObjectName("sectionIcon")
+    badge.setPixmap(icon(icon_name, ACCENT, 15).pixmap(15, 15))
+    badge.setFixedSize(15, 15)
+    layout.addWidget(badge)
+    label = QLabel(text)
+    label.setObjectName("sectionTitle")
+    layout.addWidget(label)
+    return holder
 
 
 # 代码编辑器左侧的行号绘制区域。
@@ -167,18 +189,23 @@ class CodeLensWindow(QMainWindow):
         menu = self.menuBar().addMenu("项目")
         open_action = QAction("打开项目目录", self)
         open_action.setShortcut("Ctrl+O")
+        open_action.setIcon(icon("folder", "#46566E"))
         open_action.triggered.connect(self.open_project)
         menu.addAction(open_action)
         zip_action = QAction("导入 ZIP 项目", self)
+        zip_action.setIcon(icon("archive", "#46566E"))
         zip_action.triggered.connect(self.import_zip)
         menu.addAction(zip_action)
         vector_action = QAction("生成当前版本向量", self)
+        vector_action.setIcon(icon("bolt", "#46566E"))
         vector_action.triggered.connect(self.start_embedding)
         menu.addAction(vector_action)
         rescan_action = QAction("重新扫描当前版本", self)
+        rescan_action.setIcon(icon("refresh", "#46566E"))
         rescan_action.triggered.connect(self.rescan_current_version)
         menu.addAction(rescan_action)
         history_action = QAction("查看版本历史", self)
+        history_action.setIcon(icon("layers", "#46566E"))
         history_action.triggered.connect(self.show_version_history)
         menu.addAction(history_action)
         menu.addSeparator()
@@ -187,39 +214,39 @@ class CodeLensWindow(QMainWindow):
         menu.addAction(quit_action)
         settings_menu = self.menuBar().addMenu("设置")
         settings_action = QAction("模型与 API 配置", self)
+        settings_action.setIcon(icon("sparkle", "#46566E"))
         settings_action.triggered.connect(self.open_settings)
         settings_menu.addAction(settings_action)
 
     def _build_ui(self) -> None:
         self.setStatusBar(QStatusBar(self))
         central = QWidget()
-        root = QVBoxLayout(central)
-        root.setContentsMargins(16, 14, 16, 12)
-        root.setSpacing(10)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        header = QHBoxLayout()
-        title_box = QVBoxLayout()
-        title = QLabel("代码语义检索工作台")
-        title.setObjectName("pageTitle")
-        subtitle = QLabel("AST 辅助分块 · Embedding 向量化 · FAISS 语义检索 · 可追溯问答")
-        subtitle.setObjectName("mutedLabel")
-        title_box.addWidget(title)
-        title_box.addWidget(subtitle)
-        header.addLayout(title_box)
-        header.addStretch()
-        self.panel_buttons = []
-        for label, index in (("项目", 0), ("代码", 1), ("问答", 2)):
-            button = QPushButton(label)
-            button.setCheckable(True)
-            button.setChecked(True)
-            button.setObjectName("panelToggle")
-            button.toggled.connect(lambda checked, i=index: self.toggle_panel(i, checked))
-            self.panel_buttons.append(button)
-            header.addWidget(button)
-        self.project_label = QLabel("未打开项目")
-        self.project_label.setObjectName("projectBadge")
-        header.addWidget(self.project_label)
-        root.addLayout(header)
+        # 顶部品牌渐变条与状态栏右侧的状态点，都属于装饰性元素。
+        accent = QFrame()
+        accent.setObjectName("accentStrip")
+        accent.setFixedHeight(3)
+        outer.addWidget(accent)
+
+        body = QWidget()
+        body.setObjectName("workspace")
+        root = QVBoxLayout(body)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(10)
+        outer.addWidget(body, 1)
+
+        self.header = AppHeader()
+        self.header.panel_toggled.connect(self.toggle_panel)
+        self.panel_buttons = self.header.panel_buttons
+        self.project_label = self.header.project_label
+        root.addWidget(self.header)
+
+        self.status_dot = QLabel("● 就绪")
+        self.status_dot.setObjectName("statusDot")
+        self.statusBar().addPermanentWidget(self.status_dot)
 
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.main_splitter.setObjectName("mainSplitter")
@@ -251,11 +278,12 @@ class CodeLensWindow(QMainWindow):
         panel = QWidget()
         panel.setObjectName("panel")
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 0, 8, 0)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(9)
         heading = QHBoxLayout()
-        heading.addWidget(QLabel("项目文件"))
+        heading.addWidget(section_heading("项目文件", "folder"))
         heading.addStretch()
-        open_button = QPushButton("导入")
+        open_button = QPushButton(icon("folder", "#FFFFFF", 15), " 导入")
         open_button.setMenu(self._project_menu())
         heading.addWidget(open_button)
         layout.addLayout(heading)
@@ -269,6 +297,8 @@ class CodeLensWindow(QMainWindow):
         self.version_selector.currentIndexChanged.connect(self.on_version_selected)
         version_row.addWidget(self.version_selector, 1)
         rescan_button = QPushButton("重新扫描")
+        rescan_button.setObjectName("ghostButton")
+        rescan_button.setIcon(icon("refresh", "#46566E", 15))
         rescan_button.clicked.connect(self.rescan_current_version)
         version_row.addWidget(rescan_button)
         layout.addLayout(version_row)
@@ -283,7 +313,8 @@ class CodeLensWindow(QMainWindow):
         panel = QWidget()
         panel.setObjectName("panel")
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(8, 0, 8, 0)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(9)
         bar = QHBoxLayout()
         self.file_title = QLabel("代码预览")
         self.file_title.setObjectName("sectionTitle")
@@ -293,6 +324,7 @@ class CodeLensWindow(QMainWindow):
         self.vector_status_label.setObjectName("mutedLabel")
         bar.addWidget(self.vector_status_label)
         self.embed_button = QPushButton("生成向量")
+        self.embed_button.setIcon(icon("bolt", "#FFFFFF", 15))
         self.embed_button.clicked.connect(self.start_embedding)
         bar.addWidget(self.embed_button)
         self.location_label = QLabel("未选择文件")
@@ -314,6 +346,7 @@ class CodeLensWindow(QMainWindow):
         self.chunk_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.chunk_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.chunk_table.setSortingEnabled(True)
+        self.chunk_table.setAlternatingRowColors(True)
         self.chunk_table.verticalHeader().setDefaultSectionSize(26)
         self.chunk_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.chunk_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
@@ -325,9 +358,7 @@ class CodeLensWindow(QMainWindow):
         ast_layout.setContentsMargins(0, 4, 0, 0)
         ast_layout.setSpacing(6)
         ast_bar = QHBoxLayout()
-        ast_title = QLabel("AST 代码块")
-        ast_title.setObjectName("sectionTitle")
-        ast_bar.addWidget(ast_title)
+        ast_bar.addWidget(section_heading("AST 代码块", "layers"))
         ast_hint = QLabel("单击行定位源码，单击表头排序")
         ast_hint.setObjectName("mutedLabel")
         ast_bar.addWidget(ast_hint)
@@ -371,78 +402,8 @@ class CodeLensWindow(QMainWindow):
         return self.chat_panel
 
     def _apply_style(self) -> None:
-        self.setStyleSheet("""
-            QMainWindow, QWidget { background: #F4F7FB; color: #1F2937; }
-            QMenuBar { background: #FFFFFF; border-bottom: 1px solid #E5E7EB; padding: 2px; }
-            QMenuBar::item { padding: 6px 12px; }
-            #panel { background: #F4F7FB; }
-            QTreeWidget, QPlainTextEdit { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 10px; }
-            QTreeWidget { padding: 7px; }
-            QTreeWidget::item { padding: 3px 2px; border-radius: 5px; }
-            QTreeWidget::item:selected { background: #E7F0FF; color: #1456B8; }
-            QPlainTextEdit { padding: 10px; selection-background-color: #DCEAFF; }
-            QPushButton { background: #2563EB; color: white; border: none; border-radius: 7px; padding: 7px 14px; }
-            QPushButton:hover { background: #1D4ED8; }
-            QPushButton:pressed { background: #1746A2; }
-            QPushButton:disabled { background: #B9C8DA; color: #F1F5F9; }
-            #ghostButton { background: #E8EEF7; color: #4B6381; border: 1px solid #D5E0EE; }
-            #ghostButton:hover { background: #DCE9FA; color: #1D4ED8; }
-            #ghostButton:pressed { background: #CFE0F6; }
-            #ghostButton:disabled { background: #EDF1F7; color: #A2AFC0; border-color: #E2E8F0; }
-            #panelToggle { background: #E8EEF7; color: #4B6381; border: 1px solid #D5E0EE; padding: 6px 13px; }
-            #panelToggle:hover { background: #DCE9FA; color: #1D4ED8; }
-            #panelToggle:checked { background: #2563EB; color: white; border-color: #2563EB; }
-            #mainSplitter::handle { background: #DCE5F0; width: 7px; margin: 4px 1px; border-radius: 3px; }
-            #codeSplitter::handle { background: #CBD5E1; height: 8px; margin: 2px 0; border-radius: 3px; }
-            #codeSplitter::handle:hover { background: #6EA0E8; }
-            #mainSplitter::handle:hover { background: #6EA0E8; }
-            QScrollBar:vertical { background: #F1F5F9; width: 12px; margin: 3px; border-radius: 6px; }
-            QScrollBar::handle:vertical { background: #B9C8DA; min-height: 36px; border-radius: 6px; }
-            QScrollBar::handle:vertical:hover { background: #7E9BC0; }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-            QScrollBar:horizontal { background: #F1F5F9; height: 12px; margin: 3px; border-radius: 6px; }
-            QScrollBar::handle:horizontal { background: #B9C8DA; min-width: 36px; border-radius: 6px; }
-            QScrollBar::handle:horizontal:hover { background: #7E9BC0; }
-            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }
-            #pageTitle { font-size: 22px; font-weight: 700; color: #17365D; }
-            #sectionTitle { font-size: 14px; font-weight: 600; }
-            #mutedLabel { color: #6B7280; }
-            #projectBadge { background: #E8F1FF; color: #1D4ED8; border-radius: 12px; padding: 6px 12px; }
-            #chatScroll { background: #F4F7FB; border: none; }
-            #chatFeed, #chatRow, #evidenceGroup { background: transparent; }
-            #chatBubbleUser { background: #2563EB; border-radius: 12px; }
-            #chatBubbleUserText { background: transparent; color: #FFFFFF; }
-            #chatBubbleAssistant { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 12px; }
-            #chatBubbleAssistantText { background: transparent; color: #1F2937; }
-            #chatSystemNote { background: transparent; color: #6B7280; }
-            #chatSystemNoteError { background: transparent; color: #B91C1C; }
-            #evidenceCard { background: #F8FAFF; border: 1px solid #D7E0EA; border-radius: 10px; }
-            #evidenceCard:hover { background: #EEF5FF; border-color: #6EA0E8; }
-            #evidenceCard:focus { border-color: #2563EB; }
-            #evidenceBadge { background: #2563EB; color: #FFFFFF; border-radius: 8px; padding: 1px 7px; font-weight: 600; }
-            #evidenceSymbol { background: transparent; color: #17365D; font-weight: 600; }
-            #evidenceScore { background: transparent; color: #6B7280; }
-            #evidencePath { background: transparent; color: #64748B; }
-            #evidenceBar, #busyBar { background: #E2E8F0; border: none; border-radius: 2px; }
-            #evidenceBar::chunk { background: #6EA0E8; border-radius: 2px; }
-            #busyBar::chunk { background: #2563EB; border-radius: 2px; }
-            QDialog { background: #F4F7FB; }
-            QGroupBox { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 10px; margin-top: 14px; padding: 14px 12px 10px 12px; }
-            QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 14px; padding: 0 5px; color: #17365D; font-weight: 600; }
-            QGroupBox QLabel { background: transparent; }
-            QLineEdit { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 7px; padding: 6px 8px; }
-            QLineEdit:focus { border-color: #2563EB; }
-            QTableWidget { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 10px; gridline-color: #EEF2F7; }
-            QTableWidget::item { padding: 3px 6px; }
-            QTableWidget::item:selected { background: #E7F0FF; color: #1456B8; }
-            QHeaderView::section { background: #F1F5F9; color: #46556B; border: none; border-right: 1px solid #E2E8F0; border-bottom: 1px solid #E2E8F0; padding: 6px 8px; }
-            #progressPanel { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 10px; }
-            #progressPanel QLabel { background: transparent; }
-            #progressTitle { font-weight: 600; color: #17365D; }
-            #taskBar { background: #E2E8F0; border: none; border-radius: 3px; }
-            #taskBar::chunk { background: #2563EB; border-radius: 3px; }
-            #fieldError { color: #B91C1C; }
-        """)
+        # 样式集中在 ui/theme.py，便于统一调整配色。
+        self.setStyleSheet(APP_STYLESHEET)
 
     def toggle_panel(self, index: int, visible: bool) -> None:
         """显示或隐藏工作区，并按用户上次调整的宽度还原。"""
@@ -548,7 +509,7 @@ class CodeLensWindow(QMainWindow):
     def _start_import(self, source_type: str, path: Path) -> None:
         # 导入放在后台线程中执行，避免扫描大型项目时冻结界面。
         titles = {"zip": "正在导入 ZIP 项目", "rescan": "正在重新扫描当前版本"}
-        self._active_task = "import"
+        self._set_active_task("import")
         self.progress_panel.start(titles.get(source_type, "正在导入项目目录"))
         self.statusBar().showMessage("准备导入项目…")
         self.import_thread = QThread(self)
@@ -574,7 +535,7 @@ class CodeLensWindow(QMainWindow):
         )
 
     def _import_finished(self, version) -> None:
-        self._active_task = None
+        self._set_active_task(None)
         # 导入完成后刷新项目树、版本标签和 SQLite 中的代码块列表。
         self.current_version_id = version.version_id
         self.current_project_id = version.project_id
@@ -591,13 +552,13 @@ class CodeLensWindow(QMainWindow):
         self.progress_panel.finish(status, failed_count=version.failed_count)
 
     def _import_failed(self, message: str) -> None:
-        self._active_task = None
+        self._set_active_task(None)
         self.progress_panel.fail(f"导入失败：{message}")
         QMessageBox.critical(self, "导入失败", message)
         self.statusBar().showMessage("项目导入失败")
 
     def _import_cancelled(self, message: str) -> None:
-        self._active_task = None
+        self._set_active_task(None)
         removed = self._discard_unfinished_versions()
         detail = f"，已清理 {removed} 条未完成的版本记录" if removed else ""
         self.progress_panel.cancel_done(f"{message}{detail}")
@@ -623,6 +584,15 @@ class CodeLensWindow(QMainWindow):
             return
         self.progress_panel.cancel_button.setEnabled(False)
         self.statusBar().showMessage(message)
+
+    def _set_active_task(self, task: str | None) -> None:
+        """记录当前任务类型，并同步状态栏右侧的状态指示灯。"""
+        self._active_task = task
+        busy = task is not None
+        self.status_dot.setText("● 运行中" if busy else "● 就绪")
+        self.status_dot.setStyleSheet(
+            f"color: {'#2563EB' if busy else '#94A3B8'}; font-weight: {'600' if busy else '400'};"
+        )
 
     def show_failed_files_for_current(self) -> None:
         version_id = self._failed_version_id or self.current_version_id
@@ -785,7 +755,7 @@ class CodeLensWindow(QMainWindow):
             return
         self.vector_status_label.setText("向量：生成中")
         self.embed_button.setEnabled(False)
-        self._active_task = "embedding"
+        self._set_active_task("embedding")
         self.progress_panel.start("正在生成当前版本向量")
         self.embedding_thread = QThread(self)
         self.embedding_worker = EmbeddingWorker(self.embedding_service, self.vector_service, self.repository, self.current_version_id, chunks, cfg)
@@ -807,7 +777,7 @@ class CodeLensWindow(QMainWindow):
         self.statusBar().showMessage(f"向量化中：{done}/{total}")
 
     def _embedding_finished(self, index) -> None:
-        self._active_task = None
+        self._set_active_task(None)
         self.embed_button.setEnabled(True)
         self.vector_status_label.setText(f"向量：已完成（{index.chunk_count} 个）")
         message = f"向量索引已生成：{index.chunk_count} 个代码块，维度 {index.dimensions}"
@@ -815,7 +785,7 @@ class CodeLensWindow(QMainWindow):
         self.progress_panel.finish(message)
 
     def _embedding_failed(self, message: str) -> None:
-        self._active_task = None
+        self._set_active_task(None)
         self.embed_button.setEnabled(True)
         self.vector_status_label.setText("向量：失败")
         self.progress_panel.fail(f"向量化失败：{message}")
@@ -823,7 +793,7 @@ class CodeLensWindow(QMainWindow):
         self.statusBar().showMessage("向量化失败")
 
     def _embedding_cancelled(self, message: str) -> None:
-        self._active_task = None
+        self._set_active_task(None)
         self.embed_button.setEnabled(True)
         self.vector_status_label.setText("向量：未生成")
         self.progress_panel.cancel_done(message)

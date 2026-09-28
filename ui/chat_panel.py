@@ -23,6 +23,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .icons import icon
+from .theme import ACCENT
+
 
 ASK_BUTTON_TEXT = "问答并引用"
 BUSY_BUTTON_TEXT = "回答生成中…"
@@ -257,10 +260,16 @@ class ChatPanel(QWidget):
         self._busy_row: QWidget | None = None
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 0, 0, 0)
-        root.setSpacing(8)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(9)
 
         header = QHBoxLayout()
+        header.setSpacing(7)
+        badge = QLabel()
+        badge.setObjectName("sectionIcon")
+        badge.setPixmap(icon("chat", ACCENT, 15).pixmap(15, 15))
+        badge.setFixedSize(15, 15)
+        header.addWidget(badge)
         title = QLabel("代码问答")
         title.setObjectName("sectionTitle")
         header.addWidget(title)
@@ -270,6 +279,7 @@ class ChatPanel(QWidget):
         header.addStretch()
         self.clear_button = QPushButton("清空对话")
         self.clear_button.setObjectName("ghostButton")
+        self.clear_button.setIcon(icon("trash", "#46566E", 15))
         self.clear_button.clicked.connect(lambda: self.clear_requested.emit())
         header.addWidget(self.clear_button)
         root.addLayout(header)
@@ -302,9 +312,11 @@ class ChatPanel(QWidget):
         actions.addStretch()
         self.search_button = QPushButton("语义检索")
         self.search_button.setObjectName("ghostButton")
+        self.search_button.setIcon(icon("search", "#46566E", 15))
         self.search_button.clicked.connect(lambda: self.search_requested.emit())
         actions.addWidget(self.search_button)
         self.ask_button = QPushButton(ASK_BUTTON_TEXT)
+        self.ask_button.setIcon(icon("chat", "#FFFFFF", 15))
         self.ask_button.clicked.connect(lambda: self.ask_requested.emit())
         actions.addWidget(self.ask_button)
         root.addLayout(actions)
