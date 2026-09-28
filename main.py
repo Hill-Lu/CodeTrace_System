@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -148,6 +149,9 @@ class CodeHighlighter(QSyntaxHighlighter):
 
 
 class CodeLensWindow(QMainWindow):
+    # 首次打开时三个工作区的默认宽度：项目区、代码区、问答区。
+    DEFAULT_PANEL_SIZES = (290, 720, 450)
+
     def __init__(self) -> None:
         super().__init__()
         self.settings = QSettings("ASTSystem", "CodeLens")
@@ -166,12 +170,15 @@ class CodeLensWindow(QMainWindow):
         self.answer_thread: QThread | None = None
         self.answer_worker: AnswerWorker | None = None
         self.project_display_name = ""
+        # 记录每个工作区被手动调整或隐藏前的宽度，重新显示时按原宽度还原。
+        self._panel_widths: dict[int, int] = {}
         self.setWindowTitle("基于 AST 分块的多语言代码语义检索与可追溯问答系统")
         self.resize(1440, 900)
         self.setMinimumSize(1080, 680)
         self._build_menu()
         self._build_ui()
         self._apply_style()
+        self._restore_layout()
         self.import_progress = QProgressBar(self)
         self.import_progress.setRange(0, 0)
         self.import_progress.setFixedWidth(230)
@@ -254,7 +261,8 @@ class CodeLensWindow(QMainWindow):
         self.main_splitter.setCollapsible(0, True)
         self.main_splitter.setCollapsible(1, False)
         self.main_splitter.setCollapsible(2, True)
-        self.main_splitter.setSizes([290, 720, 450])
+        self.main_splitter.setSizes(list(self.DEFAULT_PANEL_SIZES))
+        self.main_splitter.splitterMoved.connect(self._on_splitter_moved)
         root.addWidget(self.main_splitter, 1)
         self.setCentralWidget(central)
 
@@ -324,6 +332,8 @@ class CodeLensWindow(QMainWindow):
         self.chunk_table.setHorizontalHeaderLabels(["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源", "相似度"])
         self.chunk_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.chunk_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.chunk_table.setSortingEnabled(True)
+        self.chunk_table.verticalHeader().setDefaultSectionSize(26)
         self.chunk_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.chunk_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.chunk_table.itemSelectionChanged.connect(self.on_chunk_selected)
@@ -332,10 +342,27 @@ class CodeLensWindow(QMainWindow):
         ast_panel.setMinimumHeight(0)
         ast_layout = QVBoxLayout(ast_panel)
         ast_layout.setContentsMargins(0, 4, 0, 0)
-        ast_hint = QLabel("AST 代码块（拖动上方分隔条调整高度，向下拖动可隐藏）")
+        ast_layout.setSpacing(6)
+        ast_bar = QHBoxLayout()
+        ast_title = QLabel("AST 代码块")
+        ast_title.setObjectName("sectionTitle")
+        ast_bar.addWidget(ast_title)
+        ast_hint = QLabel("单击行定位源码，单击表头排序")
         ast_hint.setObjectName("mutedLabel")
-        ast_layout.addWidget(ast_hint)
+        ast_bar.addWidget(ast_hint)
+        ast_bar.addStretch()
+        self.chunk_count_label = QLabel("")
+        self.chunk_count_label.setObjectName("mutedLabel")
+        ast_bar.addWidget(self.chunk_count_label)
+        self.chunk_filter = QLineEdit()
+        self.chunk_filter.setPlaceholderText("过滤：路径 / 语言 / 节点 / 符号")
+        self.chunk_filter.setClearButtonEnabled(True)
+        self.chunk_filter.setFixedWidth(230)
+        self.chunk_filter.textChanged.connect(self._apply_chunk_filter)
+        ast_bar.addWidget(self.chunk_filter)
+        ast_layout.addLayout(ast_bar)
         ast_layout.addWidget(self.chunk_table, 1)
+        self._apply_chunk_filter()
 
         self.code_splitter = QSplitter(Qt.Orientation.Vertical)
         self.code_splitter.setObjectName("codeSplitter")
@@ -424,19 +451,94 @@ class CodeLensWindow(QMainWindow):
             QGroupBox QLabel { background: transparent; }
             QLineEdit { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 7px; padding: 6px 8px; }
             QLineEdit:focus { border-color: #2563EB; }
+            QTableWidget { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 10px; gridline-color: #EEF2F7; }
+            QTableWidget::item { padding: 3px 6px; }
+            QTableWidget::item:selected { background: #E7F0FF; color: #1456B8; }
+            QHeaderView::section { background: #F1F5F9; color: #46556B; border: none; border-right: 1px solid #E2E8F0; border-bottom: 1px solid #E2E8F0; padding: 6px 8px; }
             #fieldError { color: #B91C1C; }
         """)
 
     def toggle_panel(self, index: int, visible: bool) -> None:
-        """Show or hide one of the three work areas while keeping the splitter usable."""
+        """显示或隐藏工作区，并按用户上次调整的宽度还原。"""
         widget = self.panel_widgets[index]
         if not visible and index == 1:
-            # The code area is the main workspace and is always kept visible.
+            # 代码区是主工作区，始终保持可见。
             self.panel_buttons[index].setChecked(True)
             return
+        if widget.isVisible() == visible:
+            return
+        if not visible:
+            self._remember_panel_width(index)
         widget.setVisible(visible)
         if visible:
-            self.main_splitter.setSizes([290, 720, 450])
+            self._restore_panel_width(index)
+
+    def _remember_panel_width(self, index: int) -> None:
+        sizes = self.main_splitter.sizes()
+        if 0 <= index < len(sizes) and sizes[index] > 0:
+            self._panel_widths[index] = sizes[index]
+
+    def _on_splitter_moved(self, _position: int, _index: int) -> None:
+        sizes = self.main_splitter.sizes()
+        for index, size in enumerate(sizes):
+            if size > 0 and self.panel_widgets[index].isVisible():
+                self._panel_widths[index] = size
+
+    def _restore_panel_width(self, index: int) -> None:
+        """让重新显示的面板回到之前宽度，其余面板按比例让出空间。"""
+        sizes = self.main_splitter.sizes()
+        total = sum(sizes)
+        if total <= 0:
+            return
+        others = [i for i, widget in enumerate(self.panel_widgets) if i != index and widget.isVisible()]
+        if not others:
+            return
+        fallback = self.DEFAULT_PANEL_SIZES[index]
+        target = min(max(int(self._panel_widths.get(index) or fallback), 200), max(total - 320, 200))
+        remaining = total - target
+        other_total = sum(sizes[i] for i in others) or 1
+        new_sizes = list(sizes)
+        for i in others:
+            new_sizes[i] = int(round(remaining * sizes[i] / other_total))
+        new_sizes[index] = target
+        self.main_splitter.setSizes(new_sizes)
+        self._on_splitter_moved(0, 0)
+
+    def _save_layout(self) -> None:
+        """退出前保存分隔条比例、面板可见性和窗口大小。"""
+        self.settings.setValue("layout/main_splitter", self.main_splitter.saveState())
+        self.settings.setValue("layout/code_splitter", self.code_splitter.saveState())
+        self.settings.setValue(
+            "layout/panels",
+            "".join("1" if widget.isVisible() else "0" for widget in self.panel_widgets),
+        )
+        self.settings.setValue("layout/geometry", self.saveGeometry())
+        self.settings.sync()
+
+    def _restore_layout(self) -> None:
+        geometry = self.settings.value("layout/geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        panels = str(self.settings.value("layout/panels", "111") or "111")
+        if len(panels) == len(self.panel_widgets):
+            for index, flag in enumerate(panels):
+                visible = flag == "1" or index == 1
+                button = self.panel_buttons[index]
+                button.blockSignals(True)
+                button.setChecked(visible)
+                button.blockSignals(False)
+                self.panel_widgets[index].setVisible(visible)
+        state = self.settings.value("layout/main_splitter")
+        if state is not None:
+            self.main_splitter.restoreState(state)
+        code_state = self.settings.value("layout/code_splitter")
+        if code_state is not None:
+            self.code_splitter.restoreState(code_state)
+        self._on_splitter_moved(0, 0)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self._save_layout()
+        super().closeEvent(event)
 
     def open_project(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择项目目录")
@@ -564,15 +666,20 @@ class CodeLensWindow(QMainWindow):
 
     def populate_chunks(self, version_id: str) -> None:
         rows = self.repository.list_chunks(version_id)
-        self.chunk_table.setRowCount(0)
-        for row in rows:
-            index = self.chunk_table.rowCount()
-            self.chunk_table.insertRow(index)
-            values = [row["relative_path"], row["language"], row["node_type"], row["symbol_name"] or "（未命名）", str(row["start_line"]), str(row["end_line"]), row["parse_mode"], ""]
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 0: item.setData(Qt.ItemDataRole.UserRole, row["absolute_path"])
-                self.chunk_table.setItem(index, column, item)
+        self._fill_chunk_table([
+            {
+                "relative_path": row["relative_path"],
+                "language": row["language"],
+                "node_type": row["node_type"],
+                "symbol_name": row["symbol_name"] or "（未命名）",
+                "start_line": row["start_line"],
+                "end_line": row["end_line"],
+                "parse_mode": row["parse_mode"],
+                "score": None,
+                "absolute_path": row["absolute_path"],
+            }
+            for row in rows
+        ])
 
     def _embedding_config(self) -> dict[str, str]:
         """读取本机 Embedding 配置，不从项目文件读取密钥。"""
@@ -727,16 +834,71 @@ class CodeLensWindow(QMainWindow):
         return items
 
     def _show_search_results(self, rows, scores: dict[str, float]) -> None:
+        self._fill_chunk_table([
+            {
+                "relative_path": row["relative_path"],
+                "language": row["language"],
+                "node_type": row["node_type"],
+                "symbol_name": row["symbol_name"] or "（未命名）",
+                "start_line": row["start_line"],
+                "end_line": row["end_line"],
+                "parse_mode": row["parse_mode"],
+                "score": float(scores.get(row["chunk_id"], 0.0)),
+                "absolute_path": row["absolute_path"],
+            }
+            for row in rows
+        ])
+        # 检索结果按相似度从高到低排列，最相关的代码块排在最前。
+        self.chunk_table.sortItems(7, Qt.SortOrder.DescendingOrder)
+
+    def _fill_chunk_table(self, records: list[dict]) -> None:
+        """统一填充 AST 表格；填充期间关闭排序和信号，避免行序跳动和误触发定位。"""
+        self.chunk_table.setSortingEnabled(False)
+        self.chunk_table.blockSignals(True)
         self.chunk_table.setRowCount(0)
-        for row in rows:
+        for record in records:
             index = self.chunk_table.rowCount()
             self.chunk_table.insertRow(index)
-            values = [row["relative_path"], row["language"], row["node_type"], row["symbol_name"] or "（未命名）", str(row["start_line"]), str(row["end_line"]), row["parse_mode"], f"{scores.get(row['chunk_id'], 0.0):.4f}"]
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, row["absolute_path"])
-                self.chunk_table.setItem(index, column, item)
+            self._set_chunk_row(index, record)
+        self.chunk_table.blockSignals(False)
+        self.chunk_table.setSortingEnabled(True)
+        self._apply_chunk_filter()
+
+    def _set_chunk_row(self, index: int, record: dict) -> None:
+        for column, key in enumerate(("relative_path", "language", "node_type", "symbol_name")):
+            item = QTableWidgetItem(str(record[key]))
+            if column == 0:
+                item.setData(Qt.ItemDataRole.UserRole, record["absolute_path"])
+            self.chunk_table.setItem(index, column, item)
+        for column, key in ((4, "start_line"), (5, "end_line")):
+            item = QTableWidgetItem()
+            # 行号写成数值，表头排序时按数字大小而不是字符串顺序比较。
+            item.setData(Qt.ItemDataRole.DisplayRole, int(record[key]))
+            self.chunk_table.setItem(index, column, item)
+        self.chunk_table.setItem(index, 6, QTableWidgetItem(str(record["parse_mode"])))
+        score_item = QTableWidgetItem()
+        if record.get("score") is not None:
+            score_item.setData(Qt.ItemDataRole.DisplayRole, float(record["score"]))
+        self.chunk_table.setItem(index, 7, score_item)
+
+    def _apply_chunk_filter(self) -> None:
+        """按路径、语言、节点类型、符号名和解析方式过滤表格行。"""
+        keyword = self.chunk_filter.text().strip().lower()
+        visible = 0
+        for row in range(self.chunk_table.rowCount()):
+            matched = True
+            if keyword:
+                matched = keyword in " ".join(
+                    self._cell_text(row, column) for column in (0, 1, 2, 3, 6)
+                ).lower()
+            self.chunk_table.setRowHidden(row, not matched)
+            visible += 1 if matched else 0
+        total = self.chunk_table.rowCount()
+        self.chunk_count_label.setText(f"显示 {visible} / {total} 个代码块" if total else "暂无代码块")
+
+    def _cell_text(self, row: int, column: int) -> str:
+        item = self.chunk_table.item(row, column)
+        return item.text() if item is not None else ""
 
     def on_chunk_selected(self) -> None:
         # 表格选中代码块后，打开文件并把光标定位到起始行。
@@ -782,7 +944,20 @@ class CodeLensWindow(QMainWindow):
             if end_block.isValid():
                 cursor.setPosition(end_block.position() + max(0, end_block.length() - 1), QTextCursor.MoveMode.KeepAnchor)
         self.code_view.setTextCursor(cursor)
-        self.code_view.ensureCursorVisible()
+        # setTextCursor 会把选区末尾滚进视野，长代码块定位后就只能看到块尾。
+        # 等文档布局刷新后再把证据块起始行滚到顶部。
+        QTimer.singleShot(0, lambda: self._scroll_to_line(start_line))
+
+    def _scroll_to_line(self, line: int) -> None:
+        block = self.code_view.document().findBlockByNumber(max(0, line - 1))
+        if not block.isValid():
+            return
+        # QPlainTextEdit 的垂直滚动条以行为单位，这里把像素偏移换算成行数再定位。
+        offset = self.code_view.blockBoundingGeometry(block).translated(self.code_view.contentOffset()).top()
+        block_height = max(1.0, self.code_view.blockBoundingRect(block).height())
+        bar = self.code_view.verticalScrollBar()
+        # 偏移可能为负（目标行在视野上方），此时需要向上回滚，不能截断到 0。
+        bar.setValue(bar.value() + int(round(offset / block_height)) - 1)
 
     def load_project(self, root: Path, display_name: str | None = None) -> None:
         self.project_root = root
