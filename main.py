@@ -12,31 +12,25 @@ from pathlib import Path
 from uuid import uuid4
 
 from PySide6.QtCore import Qt, QSettings, Signal, QThread, QObject, QRect, QSize, QTimer
-from PySide6.QtGui import QAction, QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QPainter
+from PySide6.QtGui import QAction, QColor, QFont, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
-    QDialogButtonBox,
     QComboBox,
     QFileDialog,
-    QFormLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QPlainTextEdit,
-    QProgressBar,
     QSplitter,
     QStatusBar,
     QTableWidget,
     QTableWidgetItem,
     QHeaderView,
-    QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -48,12 +42,38 @@ from app.project_service import ProjectService
 from app.embedding_service import EmbeddingService
 from app.chat_service import ChatService, build_evidence_context, evidence_level
 from app.vector_service import VectorService
+from ui.chat_panel import ChatPanel
+from ui.code_highlighter import CodeHighlighter, language_for_path
+from ui.failed_files_dialog import FailedFilesDialog
+from ui.app_header import AppHeader
+from ui.icons import icon
+from ui.settings_dialog import SettingsDialog
+from ui.task_progress import ProgressPanel, TaskCancelled
+from ui.theme import ACCENT, APP_STYLESHEET
 
 
 SUPPORTED_SUFFIXES = {
     ".py", ".java", ".js", ".ts", ".tsx", ".jsx", ".c", ".h", ".cpp", ".hpp",
     ".cs", ".go", ".rs", ".kt", ".kts", ".json", ".yaml", ".yml", ".md",
 }
+
+
+def section_heading(text: str, icon_name: str) -> QWidget:
+    """带小图标的区块标题，用于各面板顶部。"""
+    holder = QWidget()
+    holder.setObjectName("sectionHeading")
+    layout = QHBoxLayout(holder)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(7)
+    badge = QLabel()
+    badge.setObjectName("sectionIcon")
+    badge.setPixmap(icon(icon_name, ACCENT, 15).pixmap(15, 15))
+    badge.setFixedSize(15, 15)
+    layout.addWidget(badge)
+    label = QLabel(text)
+    label.setObjectName("sectionTitle")
+    layout.addWidget(label)
+    return holder
 
 
 # 代码编辑器左侧的行号绘制区域。
@@ -127,113 +147,10 @@ class CodeEditor(QPlainTextEdit):
 
 
 
-class CodeHighlighter(QSyntaxHighlighter):
-    """A deliberately small highlighter for the initial code preview."""
-
-    def highlightBlock(self, text: str) -> None:  # noqa: N802 - Qt API name
-        keywords = {
-            "class", "def", "function", "return", "import", "from", "public",
-            "private", "protected", "static", "void", "new", "if", "else", "for",
-            "while", "try", "catch", "const", "let", "var", "async", "await",
-        }
-        fmt = QTextCharFormat()
-        fmt.setForeground(QColor("#569CD6"))
-        for word in keywords:
-            start = 0
-            while True:
-                index = text.find(word, start)
-                if index < 0:
-                    break
-                before = text[index - 1] if index else " "
-                after_index = index + len(word)
-                after = text[after_index] if after_index < len(text) else " "
-                if not (before.isalnum() or before == "_") and not (after.isalnum() or after == "_"):
-                    self.setFormat(index, len(word), fmt)
-                start = after_index
-
-
-class SettingsDialog(QDialog):
-    settings_saved = Signal(dict)
-
-    def __init__(self, settings: QSettings, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.settings = settings
-        self.setWindowTitle("模型与 API 设置")
-        self.setMinimumWidth(520)
-
-        form = QFormLayout()
-        self.chat_url = QLineEdit(settings.value("chat/url", ""))
-        self.chat_model = QLineEdit(settings.value("chat/model", ""))
-        self.chat_key = QLineEdit(settings.value("chat/key", ""))
-        self.chat_key.setEchoMode(QLineEdit.EchoMode.Password)
-        workspace_value = settings.value("embedding/workspace_id", "").strip()
-        default_url = settings.value("embedding/url", "") or (f"https://{workspace_value}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1" if workspace_value else "https://dashscope.aliyuncs.com/compatible-mode/v1")
-        self.embedding_url = QLineEdit(default_url)
-        self.embedding_model = QLineEdit(settings.value("embedding/model", "text-embedding-v4"))
-        self.embedding_key = QLineEdit(settings.value("embedding/key", ""))
-        self.embedding_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.embedding_workspace = QLineEdit(settings.value("embedding/workspace_id", ""))
-        self.embedding_dimensions = QLineEdit(settings.value("embedding/dimensions", "1024"))
-        self.embedding_batch_size = QLineEdit(settings.value("embedding/batch_size", "10"))
-        self.embedding_top_k = QLineEdit(settings.value("embedding/top_k", "8"))
-        form.addRow("Chat API 地址", self.chat_url)
-        form.addRow("Chat 模型", self.chat_model)
-        form.addRow("Chat API 密钥", self.chat_key)
-        form.addRow("百炼 WorkspaceId", self.embedding_workspace)
-        form.addRow("Embedding API 地址", self.embedding_url)
-        form.addRow("Embedding 模型", self.embedding_model)
-        form.addRow("Embedding API 密钥", self.embedding_key)
-        form.addRow("向量维度", self.embedding_dimensions)
-        form.addRow("批大小（最多 10）", self.embedding_batch_size)
-        form.addRow("检索返回数", self.embedding_top_k)
-
-        note = QLabel("密钥只保存到本机配置，不写入项目代码。")
-        note.setObjectName("mutedLabel")
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self.save)
-        buttons.rejected.connect(self.reject)
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("配置 Embedding 与 Chat 模型后，可进行代码检索和带引用的问答。"))
-        layout.addLayout(form)
-        layout.addWidget(note)
-        skip = QPushButton("稍后配置")
-        skip.clicked.connect(self.skip)
-        layout.addWidget(skip)
-        layout.addWidget(buttons)
-
-    def save(self) -> None:
-        embedding_url = self.embedding_url.text().strip()
-        if not embedding_url:
-            workspace = self.embedding_workspace.text().strip()
-            embedding_url = (f"https://{workspace}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
-                             if workspace else "https://dashscope.aliyuncs.com/compatible-mode/v1")
-        values = {
-            "chat/url": self.chat_url.text().strip(),
-            "chat/model": self.chat_model.text().strip(),
-            "chat/key": self.chat_key.text(),
-            "embedding/workspace_id": self.embedding_workspace.text().strip(),
-            "embedding/url": embedding_url,
-            "embedding/model": self.embedding_model.text().strip(),
-            "embedding/key": self.embedding_key.text(),
-            "embedding/dimensions": self.embedding_dimensions.text().strip() or "1024",
-            "embedding/batch_size": self.embedding_batch_size.text().strip() or "10",
-            "embedding/top_k": self.embedding_top_k.text().strip() or "8",
-            "embedding/wizard_seen": "true",
-        }
-        for key, value in values.items():
-            self.settings.setValue(key, value)
-        self.settings.sync()
-        self.settings_saved.emit(values)
-        self.accept()
-
-    def skip(self) -> None:
-        """记录用户暂时跳过配置，后续在需要向量化时再次提示。"""
-        self.settings.setValue("embedding/wizard_seen", "true")
-        self.settings.sync()
-        self.reject()
-
-
 class CodeLensWindow(QMainWindow):
+    # 首次打开时三个工作区的默认宽度：项目区、代码区、问答区。
+    DEFAULT_PANEL_SIZES = (290, 720, 450)
+
     def __init__(self) -> None:
         super().__init__()
         self.settings = QSettings("ASTSystem", "CodeLens")
@@ -252,18 +169,19 @@ class CodeLensWindow(QMainWindow):
         self.answer_thread: QThread | None = None
         self.answer_worker: AnswerWorker | None = None
         self.project_display_name = ""
+        # 记录每个工作区被手动调整或隐藏前的宽度，重新显示时按原宽度还原。
+        self._panel_widths: dict[int, int] = {}
+        self._failed_version_id: str | None = None
+        self._active_task: str | None = None
+        self.import_thread: QThread | None = None
+        self.import_worker: ImportWorker | None = None
         self.setWindowTitle("基于 AST 分块的多语言代码语义检索与可追溯问答系统")
         self.resize(1440, 900)
         self.setMinimumSize(1080, 680)
         self._build_menu()
         self._build_ui()
         self._apply_style()
-        self.import_progress = QProgressBar(self)
-        self.import_progress.setRange(0, 0)
-        self.import_progress.setFixedWidth(230)
-        self.import_progress.setTextVisible(False)
-        self.import_progress.hide()
-        self.statusBar().addPermanentWidget(self.import_progress)
+        self._restore_layout()
         self.statusBar().showMessage("请选择一个项目目录开始")
         QTimer.singleShot(0, self.maybe_show_embedding_wizard)
 
@@ -271,18 +189,23 @@ class CodeLensWindow(QMainWindow):
         menu = self.menuBar().addMenu("项目")
         open_action = QAction("打开项目目录", self)
         open_action.setShortcut("Ctrl+O")
+        open_action.setIcon(icon("folder", "#46566E"))
         open_action.triggered.connect(self.open_project)
         menu.addAction(open_action)
         zip_action = QAction("导入 ZIP 项目", self)
+        zip_action.setIcon(icon("archive", "#46566E"))
         zip_action.triggered.connect(self.import_zip)
         menu.addAction(zip_action)
         vector_action = QAction("生成当前版本向量", self)
+        vector_action.setIcon(icon("bolt", "#46566E"))
         vector_action.triggered.connect(self.start_embedding)
         menu.addAction(vector_action)
         rescan_action = QAction("重新扫描当前版本", self)
+        rescan_action.setIcon(icon("refresh", "#46566E"))
         rescan_action.triggered.connect(self.rescan_current_version)
         menu.addAction(rescan_action)
         history_action = QAction("查看版本历史", self)
+        history_action.setIcon(icon("layers", "#46566E"))
         history_action.triggered.connect(self.show_version_history)
         menu.addAction(history_action)
         menu.addSeparator()
@@ -291,39 +214,39 @@ class CodeLensWindow(QMainWindow):
         menu.addAction(quit_action)
         settings_menu = self.menuBar().addMenu("设置")
         settings_action = QAction("模型与 API 配置", self)
+        settings_action.setIcon(icon("sparkle", "#46566E"))
         settings_action.triggered.connect(self.open_settings)
         settings_menu.addAction(settings_action)
 
     def _build_ui(self) -> None:
         self.setStatusBar(QStatusBar(self))
         central = QWidget()
-        root = QVBoxLayout(central)
-        root.setContentsMargins(16, 14, 16, 12)
-        root.setSpacing(10)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        header = QHBoxLayout()
-        title_box = QVBoxLayout()
-        title = QLabel("代码语义检索工作台")
-        title.setObjectName("pageTitle")
-        subtitle = QLabel("AST 辅助分块 · Embedding 向量化 · FAISS 语义检索 · 可追溯问答")
-        subtitle.setObjectName("mutedLabel")
-        title_box.addWidget(title)
-        title_box.addWidget(subtitle)
-        header.addLayout(title_box)
-        header.addStretch()
-        self.panel_buttons = []
-        for label, index in (("项目", 0), ("代码", 1), ("问答", 2)):
-            button = QPushButton(label)
-            button.setCheckable(True)
-            button.setChecked(True)
-            button.setObjectName("panelToggle")
-            button.toggled.connect(lambda checked, i=index: self.toggle_panel(i, checked))
-            self.panel_buttons.append(button)
-            header.addWidget(button)
-        self.project_label = QLabel("未打开项目")
-        self.project_label.setObjectName("projectBadge")
-        header.addWidget(self.project_label)
-        root.addLayout(header)
+        # 顶部品牌渐变条与状态栏右侧的状态点，都属于装饰性元素。
+        accent = QFrame()
+        accent.setObjectName("accentStrip")
+        accent.setFixedHeight(3)
+        outer.addWidget(accent)
+
+        body = QWidget()
+        body.setObjectName("workspace")
+        root = QVBoxLayout(body)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(10)
+        outer.addWidget(body, 1)
+
+        self.header = AppHeader()
+        self.header.panel_toggled.connect(self.toggle_panel)
+        self.panel_buttons = self.header.panel_buttons
+        self.project_label = self.header.project_label
+        root.addWidget(self.header)
+
+        self.status_dot = QLabel("● 就绪")
+        self.status_dot.setObjectName("statusDot")
+        self.statusBar().addPermanentWidget(self.status_dot)
 
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.main_splitter.setObjectName("mainSplitter")
@@ -340,19 +263,27 @@ class CodeLensWindow(QMainWindow):
         self.main_splitter.setCollapsible(0, True)
         self.main_splitter.setCollapsible(1, False)
         self.main_splitter.setCollapsible(2, True)
-        self.main_splitter.setSizes([290, 720, 450])
+        self.main_splitter.setSizes(list(self.DEFAULT_PANEL_SIZES))
+        self.main_splitter.splitterMoved.connect(self._on_splitter_moved)
         root.addWidget(self.main_splitter, 1)
+
+        # 任务进度面板横跨三栏下方，导入和向量化共用同一个面板。
+        self.progress_panel = ProgressPanel()
+        self.progress_panel.cancel_requested.connect(self.cancel_current_task)
+        self.progress_panel.details_requested.connect(self.show_failed_files_for_current)
+        root.addWidget(self.progress_panel)
         self.setCentralWidget(central)
 
     def _build_project_panel(self) -> QWidget:
         panel = QWidget()
         panel.setObjectName("panel")
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 0, 8, 0)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(9)
         heading = QHBoxLayout()
-        heading.addWidget(QLabel("项目文件"))
+        heading.addWidget(section_heading("项目文件", "folder"))
         heading.addStretch()
-        open_button = QPushButton("导入")
+        open_button = QPushButton(icon("folder", "#FFFFFF", 15), " 导入")
         open_button.setMenu(self._project_menu())
         heading.addWidget(open_button)
         layout.addLayout(heading)
@@ -366,6 +297,8 @@ class CodeLensWindow(QMainWindow):
         self.version_selector.currentIndexChanged.connect(self.on_version_selected)
         version_row.addWidget(self.version_selector, 1)
         rescan_button = QPushButton("重新扫描")
+        rescan_button.setObjectName("ghostButton")
+        rescan_button.setIcon(icon("refresh", "#46566E", 15))
         rescan_button.clicked.connect(self.rescan_current_version)
         version_row.addWidget(rescan_button)
         layout.addLayout(version_row)
@@ -380,7 +313,8 @@ class CodeLensWindow(QMainWindow):
         panel = QWidget()
         panel.setObjectName("panel")
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(8, 0, 8, 0)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(9)
         bar = QHBoxLayout()
         self.file_title = QLabel("代码预览")
         self.file_title.setObjectName("sectionTitle")
@@ -390,6 +324,7 @@ class CodeLensWindow(QMainWindow):
         self.vector_status_label.setObjectName("mutedLabel")
         bar.addWidget(self.vector_status_label)
         self.embed_button = QPushButton("生成向量")
+        self.embed_button.setIcon(icon("bolt", "#FFFFFF", 15))
         self.embed_button.clicked.connect(self.start_embedding)
         bar.addWidget(self.embed_button)
         self.location_label = QLabel("未选择文件")
@@ -403,13 +338,16 @@ class CodeLensWindow(QMainWindow):
         self.code_view.setFont(QFont("Consolas", 10))
         self.code_view.setMinimumHeight(120)
         self.code_view.update_line_number_width(0)
-        CodeHighlighter(self.code_view.document())
+        self.highlighter = CodeHighlighter(self.code_view.document())
 
         self.chunk_table = QTableWidget(0, 8)
         self.chunk_table.setMinimumHeight(0)
         self.chunk_table.setHorizontalHeaderLabels(["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源", "相似度"])
         self.chunk_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.chunk_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.chunk_table.setSortingEnabled(True)
+        self.chunk_table.setAlternatingRowColors(True)
+        self.chunk_table.verticalHeader().setDefaultSectionSize(26)
         self.chunk_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.chunk_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.chunk_table.itemSelectionChanged.connect(self.on_chunk_selected)
@@ -418,10 +356,25 @@ class CodeLensWindow(QMainWindow):
         ast_panel.setMinimumHeight(0)
         ast_layout = QVBoxLayout(ast_panel)
         ast_layout.setContentsMargins(0, 4, 0, 0)
-        ast_hint = QLabel("AST 代码块（拖动上方分隔条调整高度，向下拖动可隐藏）")
+        ast_layout.setSpacing(6)
+        ast_bar = QHBoxLayout()
+        ast_bar.addWidget(section_heading("AST 代码块", "layers"))
+        ast_hint = QLabel("单击行定位源码，单击表头排序")
         ast_hint.setObjectName("mutedLabel")
-        ast_layout.addWidget(ast_hint)
+        ast_bar.addWidget(ast_hint)
+        ast_bar.addStretch()
+        self.chunk_count_label = QLabel("")
+        self.chunk_count_label.setObjectName("mutedLabel")
+        ast_bar.addWidget(self.chunk_count_label)
+        self.chunk_filter = QLineEdit()
+        self.chunk_filter.setPlaceholderText("过滤：路径 / 语言 / 节点 / 符号")
+        self.chunk_filter.setClearButtonEnabled(True)
+        self.chunk_filter.setFixedWidth(230)
+        self.chunk_filter.textChanged.connect(self._apply_chunk_filter)
+        ast_bar.addWidget(self.chunk_filter)
+        ast_layout.addLayout(ast_bar)
         ast_layout.addWidget(self.chunk_table, 1)
+        self._apply_chunk_filter()
 
         self.code_splitter = QSplitter(Qt.Orientation.Vertical)
         self.code_splitter.setObjectName("codeSplitter")
@@ -439,83 +392,100 @@ class CodeLensWindow(QMainWindow):
         return panel
 
     def _build_chat_panel(self) -> QWidget:
-        panel = QWidget()
-        panel.setObjectName("panel")
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(8, 0, 0, 0)
-        top = QHBoxLayout()
-        top.addWidget(QLabel("代码问答"))
-        top.addStretch()
-        clear = QPushButton("清空")
-        clear.clicked.connect(self.clear_chat)
-        top.addWidget(clear)
-        layout.addLayout(top)
-        self.chat_history = QListWidget()
-        welcome = QListWidgetItem("欢迎使用。导入项目后，可以在这里提问代码结构和实现逻辑。")
-        welcome.setTextAlignment(Qt.AlignmentFlag.AlignLeft)
-        self.chat_history.addItem(welcome)
-        layout.addWidget(self.chat_history, 1)
-        self.question_input = QPlainTextEdit()
-        self.question_input.setFixedHeight(100)
-        self.question_input.setPlaceholderText("例如：这个项目的用户登录流程在哪里实现？")
-        layout.addWidget(self.question_input)
-        buttons = QHBoxLayout()
-        buttons.addWidget(QLabel("输入问题后检索当前版本代码"))
-        buttons.addStretch()
-        ask = QPushButton("语义检索")
-        ask.clicked.connect(self.run_semantic_search)
-        buttons.addWidget(ask)
-        self.answer_button = QPushButton("问答并引用")
-        self.answer_button.clicked.connect(self.ask_question)
-        buttons.addWidget(self.answer_button)
-        layout.addLayout(buttons)
-        return panel
+        # 问答区由独立组件实现：气泡消息、Markdown 回答和可点击证据卡片。
+        self.chat_panel = ChatPanel()
+        self.chat_panel.search_requested.connect(self.run_semantic_search)
+        self.chat_panel.ask_requested.connect(self.ask_question)
+        self.chat_panel.clear_requested.connect(self.clear_chat)
+        self.chat_panel.evidence_activated.connect(self.on_evidence_activated)
+        self.chat_panel.reset_hint("欢迎使用。导入项目后，可以在这里提问代码结构和实现逻辑。")
+        return self.chat_panel
 
     def _apply_style(self) -> None:
-        self.setStyleSheet("""
-            QMainWindow, QWidget { background: #F4F7FB; color: #1F2937; }
-            QMenuBar { background: #FFFFFF; border-bottom: 1px solid #E5E7EB; padding: 2px; }
-            QMenuBar::item { padding: 6px 12px; }
-            #panel { background: #F4F7FB; }
-            QTreeWidget, QPlainTextEdit, QListWidget { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 10px; }
-            QTreeWidget, QListWidget { padding: 7px; }
-            QTreeWidget::item { padding: 3px 2px; border-radius: 5px; }
-            QTreeWidget::item:selected { background: #E7F0FF; color: #1456B8; }
-            QPlainTextEdit { padding: 10px; selection-background-color: #DCEAFF; }
-            QPushButton { background: #2563EB; color: white; border: none; border-radius: 7px; padding: 7px 14px; }
-            QPushButton:hover { background: #1D4ED8; }
-            QPushButton:pressed { background: #1746A2; }
-            #panelToggle { background: #E8EEF7; color: #4B6381; border: 1px solid #D5E0EE; padding: 6px 13px; }
-            #panelToggle:hover { background: #DCE9FA; color: #1D4ED8; }
-            #panelToggle:checked { background: #2563EB; color: white; border-color: #2563EB; }
-            #mainSplitter::handle { background: #DCE5F0; width: 7px; margin: 4px 1px; border-radius: 3px; }
-            #codeSplitter::handle { background: #CBD5E1; height: 8px; margin: 2px 0; border-radius: 3px; }
-            #codeSplitter::handle:hover { background: #6EA0E8; }
-            #mainSplitter::handle:hover { background: #6EA0E8; }
-            QScrollBar:vertical { background: #F1F5F9; width: 12px; margin: 3px; border-radius: 6px; }
-            QScrollBar::handle:vertical { background: #B9C8DA; min-height: 36px; border-radius: 6px; }
-            QScrollBar::handle:vertical:hover { background: #7E9BC0; }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-            QScrollBar:horizontal { background: #F1F5F9; height: 12px; margin: 3px; border-radius: 6px; }
-            QScrollBar::handle:horizontal { background: #B9C8DA; min-width: 36px; border-radius: 6px; }
-            QScrollBar::handle:horizontal:hover { background: #7E9BC0; }
-            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }
-            #pageTitle { font-size: 22px; font-weight: 700; color: #17365D; }
-            #sectionTitle { font-size: 14px; font-weight: 600; }
-            #mutedLabel { color: #6B7280; }
-            #projectBadge { background: #E8F1FF; color: #1D4ED8; border-radius: 12px; padding: 6px 12px; }
-        """)
+        # 样式集中在 ui/theme.py，便于统一调整配色。
+        self.setStyleSheet(APP_STYLESHEET)
 
     def toggle_panel(self, index: int, visible: bool) -> None:
-        """Show or hide one of the three work areas while keeping the splitter usable."""
+        """显示或隐藏工作区，并按用户上次调整的宽度还原。"""
         widget = self.panel_widgets[index]
         if not visible and index == 1:
-            # The code area is the main workspace and is always kept visible.
+            # 代码区是主工作区，始终保持可见。
             self.panel_buttons[index].setChecked(True)
             return
+        if widget.isVisible() == visible:
+            return
+        if not visible:
+            self._remember_panel_width(index)
         widget.setVisible(visible)
         if visible:
-            self.main_splitter.setSizes([290, 720, 450])
+            self._restore_panel_width(index)
+
+    def _remember_panel_width(self, index: int) -> None:
+        sizes = self.main_splitter.sizes()
+        if 0 <= index < len(sizes) and sizes[index] > 0:
+            self._panel_widths[index] = sizes[index]
+
+    def _on_splitter_moved(self, _position: int, _index: int) -> None:
+        sizes = self.main_splitter.sizes()
+        for index, size in enumerate(sizes):
+            if size > 0 and self.panel_widgets[index].isVisible():
+                self._panel_widths[index] = size
+
+    def _restore_panel_width(self, index: int) -> None:
+        """让重新显示的面板回到之前宽度，其余面板按比例让出空间。"""
+        sizes = self.main_splitter.sizes()
+        total = sum(sizes)
+        if total <= 0:
+            return
+        others = [i for i, widget in enumerate(self.panel_widgets) if i != index and widget.isVisible()]
+        if not others:
+            return
+        fallback = self.DEFAULT_PANEL_SIZES[index]
+        target = min(max(int(self._panel_widths.get(index) or fallback), 200), max(total - 320, 200))
+        remaining = total - target
+        other_total = sum(sizes[i] for i in others) or 1
+        new_sizes = list(sizes)
+        for i in others:
+            new_sizes[i] = int(round(remaining * sizes[i] / other_total))
+        new_sizes[index] = target
+        self.main_splitter.setSizes(new_sizes)
+        self._on_splitter_moved(0, 0)
+
+    def _save_layout(self) -> None:
+        """退出前保存分隔条比例、面板可见性和窗口大小。"""
+        self.settings.setValue("layout/main_splitter", self.main_splitter.saveState())
+        self.settings.setValue("layout/code_splitter", self.code_splitter.saveState())
+        self.settings.setValue(
+            "layout/panels",
+            "".join("1" if widget.isVisible() else "0" for widget in self.panel_widgets),
+        )
+        self.settings.setValue("layout/geometry", self.saveGeometry())
+        self.settings.sync()
+
+    def _restore_layout(self) -> None:
+        geometry = self.settings.value("layout/geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        panels = str(self.settings.value("layout/panels", "111") or "111")
+        if len(panels) == len(self.panel_widgets):
+            for index, flag in enumerate(panels):
+                visible = flag == "1" or index == 1
+                button = self.panel_buttons[index]
+                button.blockSignals(True)
+                button.setChecked(visible)
+                button.blockSignals(False)
+                self.panel_widgets[index].setVisible(visible)
+        state = self.settings.value("layout/main_splitter")
+        if state is not None:
+            self.main_splitter.restoreState(state)
+        code_state = self.settings.value("layout/code_splitter")
+        if code_state is not None:
+            self.code_splitter.restoreState(code_state)
+        self._on_splitter_moved(0, 0)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self._save_layout()
+        super().closeEvent(event)
 
     def open_project(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择项目目录")
@@ -538,8 +508,9 @@ class CodeLensWindow(QMainWindow):
 
     def _start_import(self, source_type: str, path: Path) -> None:
         # 导入放在后台线程中执行，避免扫描大型项目时冻结界面。
-        self.import_progress.show()
-        self.import_progress.setRange(0, 0)
+        titles = {"zip": "正在导入 ZIP 项目", "rescan": "正在重新扫描当前版本"}
+        self._set_active_task("import")
+        self.progress_panel.start(titles.get(source_type, "正在导入项目目录"))
         self.statusBar().showMessage("准备导入项目…")
         self.import_thread = QThread(self)
         self.import_worker = ImportWorker(self.project_service, source_type, path)
@@ -548,24 +519,23 @@ class CodeLensWindow(QMainWindow):
         self.import_worker.finished.connect(self._import_finished)
         self.import_worker.progress.connect(self._import_progress)
         self.import_worker.failed.connect(self._import_failed)
+        self.import_worker.cancelled.connect(self._import_cancelled)
         self.import_worker.finished.connect(self.import_thread.quit)
         self.import_worker.failed.connect(self.import_thread.quit)
+        self.import_worker.cancelled.connect(self.import_thread.quit)
         self.import_thread.finished.connect(self.import_worker.deleteLater)
         self.import_thread.finished.connect(self.import_thread.deleteLater)
         self.import_thread.start()
 
     def _import_progress(self, stage: str, current: int, total: int) -> None:
-        """在主线程更新导入进度条和状态文字。"""
-        if total > 0:
-            self.import_progress.setRange(0, total)
-            self.import_progress.setValue(min(current, total))
-            self.statusBar().showMessage(f"{stage}：{current}/{total}")
-        else:
-            self.import_progress.setRange(0, 0)
-            self.statusBar().showMessage(f"{stage}：已处理 {current} 个文件")
+        """在主线程更新进度面板和状态文字。"""
+        self.progress_panel.update_progress(stage, current, total)
+        self.statusBar().showMessage(
+            f"{stage}：{current}/{total}" if total > 0 else f"{stage}：已处理 {current} 个文件"
+        )
 
     def _import_finished(self, version) -> None:
-        self.import_progress.hide()
+        self._set_active_task(None)
         # 导入完成后刷新项目树、版本标签和 SQLite 中的代码块列表。
         self.current_version_id = version.version_id
         self.current_project_id = version.project_id
@@ -577,13 +547,57 @@ class CodeLensWindow(QMainWindow):
         self.refresh_vector_status()
         status = f"导入完成：{version.file_count} 个文件，{version.chunk_count} 个代码块，跳过 {version.skipped_count} 个，失败 {version.failed_count} 个"
         self.statusBar().showMessage(status)
-        if version.failed_count:
-            self.show_failed_files(version.version_id)
+        # 失败文件不再弹窗打断流程，改为在进度面板上给出入口。
+        self._failed_version_id = version.version_id if version.failed_count else None
+        self.progress_panel.finish(status, failed_count=version.failed_count)
 
     def _import_failed(self, message: str) -> None:
-        self.import_progress.hide()
+        self._set_active_task(None)
+        self.progress_panel.fail(f"导入失败：{message}")
         QMessageBox.critical(self, "导入失败", message)
         self.statusBar().showMessage("项目导入失败")
+
+    def _import_cancelled(self, message: str) -> None:
+        self._set_active_task(None)
+        removed = self._discard_unfinished_versions()
+        detail = f"，已清理 {removed} 条未完成的版本记录" if removed else ""
+        self.progress_panel.cancel_done(f"{message}{detail}")
+        self.statusBar().showMessage("导入已取消")
+
+    def _discard_unfinished_versions(self) -> int:
+        """删除取消导入时留下的 scanning 版本，避免下次导入复用到空版本。"""
+        with self.repository.connection() as conn:
+            rows = conn.execute("SELECT version_id FROM project_versions WHERE status='scanning'").fetchall()
+            for row in rows:
+                conn.execute("DELETE FROM project_versions WHERE version_id=?", (row["version_id"],))
+        return len(rows)
+
+    def cancel_current_task(self) -> None:
+        """取消正在进行的导入或向量化任务。"""
+        if self._active_task == "import" and self.import_worker is not None:
+            self.import_worker.cancel()
+            message = "正在取消导入…"
+        elif self._active_task == "embedding" and self.embedding_worker is not None:
+            self.embedding_worker.cancel()
+            message = "正在取消向量化…"
+        else:
+            return
+        self.progress_panel.cancel_button.setEnabled(False)
+        self.statusBar().showMessage(message)
+
+    def _set_active_task(self, task: str | None) -> None:
+        """记录当前任务类型，并同步状态栏右侧的状态指示灯。"""
+        self._active_task = task
+        busy = task is not None
+        self.status_dot.setText("● 运行中" if busy else "● 就绪")
+        self.status_dot.setStyleSheet(
+            f"color: {'#2563EB' if busy else '#94A3B8'}; font-weight: {'600' if busy else '400'};"
+        )
+
+    def show_failed_files_for_current(self) -> None:
+        version_id = self._failed_version_id or self.current_version_id
+        if version_id:
+            self.show_failed_files(version_id)
 
     def _populate_version_selector(self, project_id: str, selected_version_id: str) -> None:
         """展示一个项目的所有版本，避免重新导入后旧版本不可访问。"""
@@ -634,24 +648,26 @@ class CodeLensWindow(QMainWindow):
     def show_failed_files(self, version_id: str) -> None:
         failed = self.repository.list_failed_files(version_id)
         if not failed:
+            QMessageBox.information(self, "解析失败文件", "当前版本没有解析失败的文件。")
             return
-        preview = "\n".join(
-            f"{row['relative_path']}：{row['error_message'] or '解析失败'}" for row in failed[:10]
-        )
-        suffix = "\n…仅显示前 10 项" if len(failed) > 10 else ""
-        QMessageBox.warning(self, "部分文件未成功解析", preview + suffix)
+        FailedFilesDialog(failed, self).exec()
 
     def populate_chunks(self, version_id: str) -> None:
         rows = self.repository.list_chunks(version_id)
-        self.chunk_table.setRowCount(0)
-        for row in rows:
-            index = self.chunk_table.rowCount()
-            self.chunk_table.insertRow(index)
-            values = [row["relative_path"], row["language"], row["node_type"], row["symbol_name"] or "（未命名）", str(row["start_line"]), str(row["end_line"]), row["parse_mode"], ""]
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 0: item.setData(Qt.ItemDataRole.UserRole, row["absolute_path"])
-                self.chunk_table.setItem(index, column, item)
+        self._fill_chunk_table([
+            {
+                "relative_path": row["relative_path"],
+                "language": row["language"],
+                "node_type": row["node_type"],
+                "symbol_name": row["symbol_name"] or "（未命名）",
+                "start_line": row["start_line"],
+                "end_line": row["end_line"],
+                "parse_mode": row["parse_mode"],
+                "score": None,
+                "absolute_path": row["absolute_path"],
+            }
+            for row in rows
+        ])
 
     def _embedding_config(self) -> dict[str, str]:
         """读取本机 Embedding 配置，不从项目文件读取密钥。"""
@@ -739,32 +755,52 @@ class CodeLensWindow(QMainWindow):
             return
         self.vector_status_label.setText("向量：生成中")
         self.embed_button.setEnabled(False)
+        self._set_active_task("embedding")
+        self.progress_panel.start("正在生成当前版本向量")
         self.embedding_thread = QThread(self)
         self.embedding_worker = EmbeddingWorker(self.embedding_service, self.vector_service, self.repository, self.current_version_id, chunks, cfg)
         self.embedding_worker.moveToThread(self.embedding_thread)
         self.embedding_thread.started.connect(self.embedding_worker.run)
-        self.embedding_worker.progress.connect(lambda done, total: self.statusBar().showMessage(f"向量化中：{done}/{total}"))
+        self.embedding_worker.progress.connect(self._embedding_progress)
         self.embedding_worker.finished.connect(self._embedding_finished)
         self.embedding_worker.failed.connect(self._embedding_failed)
+        self.embedding_worker.cancelled.connect(self._embedding_cancelled)
         self.embedding_worker.finished.connect(self.embedding_thread.quit)
         self.embedding_worker.failed.connect(self.embedding_thread.quit)
+        self.embedding_worker.cancelled.connect(self.embedding_thread.quit)
         self.embedding_thread.finished.connect(self.embedding_worker.deleteLater)
         self.embedding_thread.finished.connect(self.embedding_thread.deleteLater)
         self.embedding_thread.start()
 
+    def _embedding_progress(self, done: int, total: int) -> None:
+        self.progress_panel.update_progress("向量化代码块", done, total)
+        self.statusBar().showMessage(f"向量化中：{done}/{total}")
+
     def _embedding_finished(self, index) -> None:
+        self._set_active_task(None)
         self.embed_button.setEnabled(True)
         self.vector_status_label.setText(f"向量：已完成（{index.chunk_count} 个）")
-        self.statusBar().showMessage(f"向量索引已生成：{index.chunk_count} 个代码块，维度 {index.dimensions}")
+        message = f"向量索引已生成：{index.chunk_count} 个代码块，维度 {index.dimensions}"
+        self.statusBar().showMessage(message)
+        self.progress_panel.finish(message)
 
     def _embedding_failed(self, message: str) -> None:
+        self._set_active_task(None)
         self.embed_button.setEnabled(True)
         self.vector_status_label.setText("向量：失败")
+        self.progress_panel.fail(f"向量化失败：{message}")
         QMessageBox.critical(self, "向量化失败", message)
         self.statusBar().showMessage("向量化失败")
 
+    def _embedding_cancelled(self, message: str) -> None:
+        self._set_active_task(None)
+        self.embed_button.setEnabled(True)
+        self.vector_status_label.setText("向量：未生成")
+        self.progress_panel.cancel_done(message)
+        self.statusBar().showMessage("向量化已取消")
+
     def run_semantic_search(self) -> None:
-        question = self.question_input.toPlainText().strip()
+        question = self.chat_panel.question_text()
         if not question or not self.current_version_id:
             return
         if not self._has_embedding_config():
@@ -779,22 +815,98 @@ class CodeLensWindow(QMainWindow):
         rows = self.repository.list_chunks_by_ids(self.current_version_id, [item.chunk_id for item in results])
         scores = {item.chunk_id: item.score for item in results}
         self._show_search_results(rows, scores)
-        self.chat_history.addItem(QListWidgetItem(f"检索：{question}（返回 {len(rows)} 个代码块）"))
-        self.chat_history.scrollToBottom()
-        self.question_input.clear()
+        self.chat_panel.add_user(question)
+        if rows:
+            self.chat_panel.add_note(f"语义检索返回 {len(rows)} 个代码块，已按相关度排序。")
+            self.chat_panel.add_evidence(self._evidence_items(rows, scores), title="检索结果（点击定位源码）")
+        else:
+            self.chat_panel.add_note("没有检索到相关代码块，可以换一种问法再试。")
+        self.chat_panel.clear_question()
         self.statusBar().showMessage(f"语义检索完成：返回 {len(rows)} 个结果")
 
+    def _evidence_items(self, rows, scores: dict[str, float], limit: int | None = None) -> list[dict]:
+        """把代码块行和相似度整理成证据卡片需要的数据。"""
+        selected = rows if limit is None else rows[:limit]
+        items = []
+        for number, row in enumerate(selected, 1):
+            items.append({
+                "number": number,
+                "chunk_id": row["chunk_id"],
+                "path": row["relative_path"],
+                "symbol": row["symbol_name"] or "未命名",
+                "start_line": row["start_line"],
+                "end_line": row["end_line"],
+                "score": float(scores.get(row["chunk_id"], 0.0)),
+                "absolute_path": row["absolute_path"],
+            })
+        return items
+
     def _show_search_results(self, rows, scores: dict[str, float]) -> None:
+        self._fill_chunk_table([
+            {
+                "relative_path": row["relative_path"],
+                "language": row["language"],
+                "node_type": row["node_type"],
+                "symbol_name": row["symbol_name"] or "（未命名）",
+                "start_line": row["start_line"],
+                "end_line": row["end_line"],
+                "parse_mode": row["parse_mode"],
+                "score": float(scores.get(row["chunk_id"], 0.0)),
+                "absolute_path": row["absolute_path"],
+            }
+            for row in rows
+        ])
+        # 检索结果按相似度从高到低排列，最相关的代码块排在最前。
+        self.chunk_table.sortItems(7, Qt.SortOrder.DescendingOrder)
+
+    def _fill_chunk_table(self, records: list[dict]) -> None:
+        """统一填充 AST 表格；填充期间关闭排序和信号，避免行序跳动和误触发定位。"""
+        self.chunk_table.setSortingEnabled(False)
+        self.chunk_table.blockSignals(True)
         self.chunk_table.setRowCount(0)
-        for row in rows:
+        for record in records:
             index = self.chunk_table.rowCount()
             self.chunk_table.insertRow(index)
-            values = [row["relative_path"], row["language"], row["node_type"], row["symbol_name"] or "（未命名）", str(row["start_line"]), str(row["end_line"]), row["parse_mode"], f"{scores.get(row['chunk_id'], 0.0):.4f}"]
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, row["absolute_path"])
-                self.chunk_table.setItem(index, column, item)
+            self._set_chunk_row(index, record)
+        self.chunk_table.blockSignals(False)
+        self.chunk_table.setSortingEnabled(True)
+        self._apply_chunk_filter()
+
+    def _set_chunk_row(self, index: int, record: dict) -> None:
+        for column, key in enumerate(("relative_path", "language", "node_type", "symbol_name")):
+            item = QTableWidgetItem(str(record[key]))
+            if column == 0:
+                item.setData(Qt.ItemDataRole.UserRole, record["absolute_path"])
+            self.chunk_table.setItem(index, column, item)
+        for column, key in ((4, "start_line"), (5, "end_line")):
+            item = QTableWidgetItem()
+            # 行号写成数值，表头排序时按数字大小而不是字符串顺序比较。
+            item.setData(Qt.ItemDataRole.DisplayRole, int(record[key]))
+            self.chunk_table.setItem(index, column, item)
+        self.chunk_table.setItem(index, 6, QTableWidgetItem(str(record["parse_mode"])))
+        score_item = QTableWidgetItem()
+        if record.get("score") is not None:
+            score_item.setData(Qt.ItemDataRole.DisplayRole, float(record["score"]))
+        self.chunk_table.setItem(index, 7, score_item)
+
+    def _apply_chunk_filter(self) -> None:
+        """按路径、语言、节点类型、符号名和解析方式过滤表格行。"""
+        keyword = self.chunk_filter.text().strip().lower()
+        visible = 0
+        for row in range(self.chunk_table.rowCount()):
+            matched = True
+            if keyword:
+                matched = keyword in " ".join(
+                    self._cell_text(row, column) for column in (0, 1, 2, 3, 6)
+                ).lower()
+            self.chunk_table.setRowHidden(row, not matched)
+            visible += 1 if matched else 0
+        total = self.chunk_table.rowCount()
+        self.chunk_count_label.setText(f"显示 {visible} / {total} 个代码块" if total else "暂无代码块")
+
+    def _cell_text(self, row: int, column: int) -> str:
+        item = self.chunk_table.item(row, column)
+        return item.text() if item is not None else ""
 
     def on_chunk_selected(self) -> None:
         # 表格选中代码块后，打开文件并把光标定位到起始行。
@@ -802,12 +914,58 @@ class CodeLensWindow(QMainWindow):
         if not selected: return
         row = selected[0].row()
         path = Path(self.chunk_table.item(row, 0).data(Qt.ItemDataRole.UserRole))
+        start_line = int(self.chunk_table.item(row, 4).text())
+        end_line = int(self.chunk_table.item(row, 5).text())
+        self._reveal_location(path, start_line, end_line)
+
+    def on_evidence_activated(self, payload: dict) -> None:
+        """点击问答区的证据卡片后，打开对应源码并高亮证据行区间。"""
+        absolute_path = payload.get("absolute_path")
+        if not absolute_path:
+            QMessageBox.information(self, "无法定位源码", "该证据没有关联到本地文件路径。")
+            return
+        path = Path(absolute_path)
+        if not path.is_file():
+            QMessageBox.warning(self, "文件不存在", f"找不到文件：{absolute_path}")
+            return
+        self._reveal_location(path, int(payload.get("start_line") or 1), int(payload.get("end_line") or 0))
+        self.statusBar().showMessage(
+            f"已定位证据 [{payload.get('number', '?')}] {payload.get('path', path.name)}"
+            f":{payload.get('start_line')}-{payload.get('end_line')}"
+        )
+
+    def _reveal_location(self, path: Path, start_line: int, end_line: int = 0) -> None:
+        """打开文件、滚动到起始行并高亮代码块占用的行区间。"""
         self._show_file(path)
-        self.location_label.setText(f"{self._display_path(path)}:{self.chunk_table.item(row, 4).text()}-{self.chunk_table.item(row, 5).text()}")
-        cursor = self.code_view.textCursor()
-        cursor.movePosition(cursor.MoveOperation.Start)
-        cursor.movePosition(cursor.MoveOperation.Down, cursor.MoveMode.MoveAnchor, int(self.chunk_table.item(row, 4).text()) - 1)
+        self.location_label.setText(f"{self._display_path(path)}:{start_line}-{end_line or start_line}")
+        self._select_lines(start_line, end_line)
+
+    def _select_lines(self, start_line: int, end_line: int = 0) -> None:
+        document = self.code_view.document()
+        start_block = document.findBlockByNumber(max(0, start_line - 1))
+        if not start_block.isValid():
+            return
+        cursor = QTextCursor(start_block)
+        if end_line > start_line:
+            last_index = min(end_line - 1, document.blockCount() - 1)
+            end_block = document.findBlockByNumber(max(0, last_index))
+            if end_block.isValid():
+                cursor.setPosition(end_block.position() + max(0, end_block.length() - 1), QTextCursor.MoveMode.KeepAnchor)
         self.code_view.setTextCursor(cursor)
+        # setTextCursor 会把选区末尾滚进视野，长代码块定位后就只能看到块尾。
+        # 等文档布局刷新后再把证据块起始行滚到顶部。
+        QTimer.singleShot(0, lambda: self._scroll_to_line(start_line))
+
+    def _scroll_to_line(self, line: int) -> None:
+        block = self.code_view.document().findBlockByNumber(max(0, line - 1))
+        if not block.isValid():
+            return
+        # QPlainTextEdit 的垂直滚动条以行为单位，这里把像素偏移换算成行数再定位。
+        offset = self.code_view.blockBoundingGeometry(block).translated(self.code_view.contentOffset()).top()
+        block_height = max(1.0, self.code_view.blockBoundingRect(block).height())
+        bar = self.code_view.verticalScrollBar()
+        # 偏移可能为负（目标行在视野上方），此时需要向上回滚，不能截断到 0。
+        bar.setValue(bar.value() + int(round(offset / block_height)) - 1)
 
     def load_project(self, root: Path, display_name: str | None = None) -> None:
         self.project_root = root
@@ -855,6 +1013,8 @@ class CodeLensWindow(QMainWindow):
             return
         self.file_title.setText(path.name)
         self.location_label.setText(self._display_path(path))
+        # 切换文件时同步高亮语言，避免用上一种语言的规则渲染当前源码。
+        self.highlighter.set_language(language_for_path(path))
         self.code_view.setPlainText(content)
         self.statusBar().showMessage(f"已打开：{self._display_path(path)}")
 
@@ -867,16 +1027,14 @@ class CodeLensWindow(QMainWindow):
         return path.name
 
     def ask_question(self) -> None:
-        question = self.question_input.toPlainText().strip()
+        question = self.chat_panel.question_text()
         if not question or not self.current_version_id:
             return
         if not self._has_embedding_config() or not self._has_chat_config():
             return
-        self.chat_history.addItem(QListWidgetItem(f"我：{question}"))
-        self.question_input.clear()
-        self.chat_history.scrollToBottom()
-        self.answer_button.setEnabled(False)
-        self.answer_button.setText("回答生成中…")
+        self.chat_panel.add_user(question)
+        self.chat_panel.clear_question()
+        self.chat_panel.set_busy(True, "正在检索代码并生成带引用的回答…")
         self.statusBar().showMessage("正在检索代码并生成带引用的回答…")
         self.answer_thread = QThread(self)
         self.answer_worker = AnswerWorker(
@@ -900,8 +1058,7 @@ class CodeLensWindow(QMainWindow):
         self.answer_thread.start()
 
     def _answer_finished(self, payload: dict) -> None:
-        self.answer_button.setEnabled(True)
-        self.answer_button.setText("问答并引用")
+        self.chat_panel.set_busy(False)
         if not self.current_project_id:
             return
         self._ensure_conversation()
@@ -917,20 +1074,19 @@ class CodeLensWindow(QMainWindow):
         level, reason = evidence_level(payload["average_score"])
         self.repository.save_evidence_score(str(uuid4()), answer_message_id, payload["average_score"], level, reason)
         self._show_search_results(payload["rows"], payload["scores"])
-        answer_item = QListWidgetItem(f"系统：{payload['answer']}\n\n证据可信度：{level}（平均相似度 {payload['average_score']:.4f}，{reason}）")
-        self.chat_history.addItem(answer_item)
+        self.chat_panel.add_assistant(payload["answer"], level, reason, payload["average_score"])
+        rows_by_chunk = {row["chunk_id"]: row for row in payload["rows"]}
+        items = []
         for item in payload["evidence"]:
-            self.chat_history.addItem(QListWidgetItem(
-                f"[{item['number']}] {item['path']}:{item['start_line']}-{item['end_line']} · {item['symbol']} · 相似度 {item['score']:.4f}"
-            ))
-        self.chat_history.scrollToBottom()
+            entry = dict(item)
+            entry["absolute_path"] = rows_by_chunk.get(item["chunk_id"], {}).get("absolute_path", "")
+            items.append(entry)
+        self.chat_panel.add_evidence(items)
         self.statusBar().showMessage(f"问答完成：引用 {len(payload['evidence'])} 个代码块")
 
     def _answer_failed(self, message: str) -> None:
-        self.answer_button.setEnabled(True)
-        self.answer_button.setText("问答并引用")
-        self.chat_history.addItem(QListWidgetItem(f"系统：问答失败：{message}"))
-        self.chat_history.scrollToBottom()
+        self.chat_panel.set_busy(False)
+        self.chat_panel.add_note(f"问答失败：{message}", tone="error")
         self.statusBar().showMessage("代码问答失败")
 
     def _start_new_conversation(self) -> None:
@@ -945,8 +1101,7 @@ class CodeLensWindow(QMainWindow):
 
     def clear_chat(self) -> None:
         self.current_conversation_id = None
-        self.chat_history.clear()
-        self.chat_history.addItem(QListWidgetItem("对话已清空。提问后将基于检索到的代码块生成带引用的回答。"))
+        self.chat_panel.reset_hint("对话已清空。提问后将基于检索到的代码块生成带引用的回答。")
 
 
 
@@ -1013,6 +1168,7 @@ class EmbeddingWorker(QObject):
     """后台生成当前版本向量并创建本地索引。"""
     finished = Signal(object)
     failed = Signal(str)
+    cancelled = Signal(str)
     progress = Signal(int, int)
 
     def __init__(self, embedding_service, vector_service, repository, version_id, chunks, config) -> None:
@@ -1023,14 +1179,29 @@ class EmbeddingWorker(QObject):
         self.version_id = version_id
         self.chunks = chunks
         self.config = config
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """由主线程调用，在下一批向量化开始前中断任务。"""
+        self._cancelled = True
 
     def run(self) -> None:
         try:
-            self.embedding_service.batch_size = max(1, min(int(self.config["batch_size"]), 10))
-            results = self.embedding_service.embed_chunks(
-                self.chunks, self.config["api_key"], self.config["base_url"],
-                self.config["model"], int(self.config["dimensions"]))
-            self.progress.emit(len(results), len(self.chunks))
+            batch_size = max(1, min(int(self.config["batch_size"]), 10))
+            self.embedding_service.batch_size = batch_size
+            total = len(self.chunks)
+            results = []
+            # 自己按批驱动，才能在批与批之间检查取消状态；
+            # 索引只在全部完成后才建立，取消不会留下半成品索引。
+            for start in range(0, total, batch_size):
+                if self._cancelled:
+                    self.cancelled.emit(f"已取消向量化，中断时已完成 {len(results)}/{total} 个代码块")
+                    return
+                batch = self.chunks[start:start + batch_size]
+                results.extend(self.embedding_service.embed_chunks(
+                    batch, self.config["api_key"], self.config["base_url"],
+                    self.config["model"], int(self.config["dimensions"])))
+                self.progress.emit(min(start + batch_size, total), total)
             index = self.vector_service.build_index(
                 self.version_id, results, self.config["model"], int(self.config["dimensions"]))
             self.finished.emit(index)
@@ -1042,14 +1213,24 @@ class EmbeddingWorker(QObject):
 class ImportWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
+    cancelled = Signal(str)
     progress = Signal(str, int, int)
 
     def __init__(self, service: ProjectService, source_type: str, path: Path) -> None:
         super().__init__()
         self.service, self.source_type, self.path = service, source_type, path
+        self._cancelled = False
         self.service.progress = self._report_progress
 
+    def cancel(self) -> None:
+        """由主线程调用，在下一次进度回调时中断导入。"""
+        self._cancelled = True
+
     def _report_progress(self, stage: str, current: int, total: int) -> None:
+        # ProjectService 在解压、扫描和逐文件解析的循环里都会回调进度，
+        # 在这里抛异常即可中断导入；此时版本记录尚未写入文件与代码块。
+        if self._cancelled:
+            raise TaskCancelled("已取消导入")
         self.progress.emit(stage, current, total)
 
     def run(self) -> None:
@@ -1061,6 +1242,8 @@ class ImportWorker(QObject):
             else:
                 version = self.service.import_directory(self.path)
             self.finished.emit(version)
+        except TaskCancelled as exc:
+            self.cancelled.emit(str(exc))
         except Exception as exc:
             self.failed.emit(str(exc))
 
