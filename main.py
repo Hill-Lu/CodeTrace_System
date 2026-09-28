@@ -1,13 +1,15 @@
 """代码语义检索工作台主窗口和导入交互。
 
-当前版本已经接入目录和 ZIP 导入、AST 分块、SQLite 查询以及源码定位；
-向量检索和问答接口安排在后续阶段。
+当前版本已经接入目录和 ZIP 导入、AST 分块、SQLite 查询、向量检索、
+源码定位与带代码引用的问答。
 """
 
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from PySide6.QtCore import Qt, QSettings, Signal, QThread, QObject, QRect, QSize, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QPainter
@@ -44,6 +46,7 @@ from PySide6.QtWidgets import (
 from app.database import Repository
 from app.project_service import ProjectService
 from app.embedding_service import EmbeddingService
+from app.chat_service import ChatService, build_evidence_context, evidence_level
 from app.vector_service import VectorService
 
 
@@ -190,7 +193,7 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self.save)
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("配置模型后，后续阶段即可接入代码向量化和问答。"))
+        layout.addWidget(QLabel("配置 Embedding 与 Chat 模型后，可进行代码检索和带引用的问答。"))
         layout.addLayout(form)
         layout.addWidget(note)
         skip = QPushButton("稍后配置")
@@ -239,10 +242,15 @@ class CodeLensWindow(QMainWindow):
         self.repository = Repository(app_data / "data" / "ast_system.sqlite3")
         self.project_service = ProjectService(self.repository, app_data)
         self.embedding_service = EmbeddingService()
+        self.chat_service = ChatService()
         self.vector_service = VectorService(app_data, self.repository)
         self.embedding_thread: QThread | None = None
         self.embedding_worker: EmbeddingWorker | None = None
         self.current_version_id: str | None = None
+        self.current_project_id: str | None = None
+        self.current_conversation_id: str | None = None
+        self.answer_thread: QThread | None = None
+        self.answer_worker: AnswerWorker | None = None
         self.project_display_name = ""
         self.setWindowTitle("基于 AST 分块的多语言代码语义检索与可追溯问答系统")
         self.resize(1440, 900)
@@ -271,6 +279,12 @@ class CodeLensWindow(QMainWindow):
         vector_action = QAction("生成当前版本向量", self)
         vector_action.triggered.connect(self.start_embedding)
         menu.addAction(vector_action)
+        rescan_action = QAction("重新扫描当前版本", self)
+        rescan_action.triggered.connect(self.rescan_current_version)
+        menu.addAction(rescan_action)
+        history_action = QAction("查看版本历史", self)
+        history_action.triggered.connect(self.show_version_history)
+        menu.addAction(history_action)
         menu.addSeparator()
         quit_action = QAction("退出", self)
         quit_action.triggered.connect(self.close)
@@ -346,6 +360,15 @@ class CodeLensWindow(QMainWindow):
         self.file_tree.setHeaderLabels(["文件与目录"])
         self.file_tree.itemClicked.connect(self.on_file_selected)
         layout.addWidget(self.file_tree, 1)
+        version_row = QHBoxLayout()
+        version_row.addWidget(QLabel("版本"))
+        self.version_selector = QComboBox()
+        self.version_selector.currentIndexChanged.connect(self.on_version_selected)
+        version_row.addWidget(self.version_selector, 1)
+        rescan_button = QPushButton("重新扫描")
+        rescan_button.clicked.connect(self.rescan_current_version)
+        version_row.addWidget(rescan_button)
+        layout.addLayout(version_row)
         info = QLabel("支持：Python、Java、JavaScript、TypeScript")
         info.setObjectName("mutedLabel")
         info.setWordWrap(True)
@@ -442,6 +465,9 @@ class CodeLensWindow(QMainWindow):
         ask = QPushButton("语义检索")
         ask.clicked.connect(self.run_semantic_search)
         buttons.addWidget(ask)
+        self.answer_button = QPushButton("问答并引用")
+        self.answer_button.clicked.connect(self.ask_question)
+        buttons.addWidget(self.answer_button)
         layout.addLayout(buttons)
         return panel
 
@@ -506,6 +532,8 @@ class CodeLensWindow(QMainWindow):
         menu = QMenu(self)
         menu.addAction("打开项目目录", self.open_project)
         menu.addAction("导入 ZIP 项目", self.import_zip)
+        menu.addAction("重新扫描当前版本", self.rescan_current_version)
+        menu.addAction("查看版本历史", self.show_version_history)
         return menu
 
     def _start_import(self, source_type: str, path: Path) -> None:
@@ -540,16 +568,78 @@ class CodeLensWindow(QMainWindow):
         self.import_progress.hide()
         # 导入完成后刷新项目树、版本标签和 SQLite 中的代码块列表。
         self.current_version_id = version.version_id
+        self.current_project_id = version.project_id
         self.load_project(version.root, version.project_name)
         self.populate_chunks(version.version_id)
         self.project_label.setText(f"{version.project_name} · v{version.version_number}")
+        self._populate_version_selector(version.project_id, version.version_id)
+        self._start_new_conversation()
         self.refresh_vector_status()
-        self.statusBar().showMessage(f"导入完成：{version.file_count} 个文件，{version.chunk_count} 个代码块，跳过 {version.skipped_count} 个，失败 {version.failed_count} 个")
+        status = f"导入完成：{version.file_count} 个文件，{version.chunk_count} 个代码块，跳过 {version.skipped_count} 个，失败 {version.failed_count} 个"
+        self.statusBar().showMessage(status)
+        if version.failed_count:
+            self.show_failed_files(version.version_id)
 
     def _import_failed(self, message: str) -> None:
         self.import_progress.hide()
         QMessageBox.critical(self, "导入失败", message)
         self.statusBar().showMessage("项目导入失败")
+
+    def _populate_version_selector(self, project_id: str, selected_version_id: str) -> None:
+        """展示一个项目的所有版本，避免重新导入后旧版本不可访问。"""
+        self.version_selector.blockSignals(True)
+        self.version_selector.clear()
+        for version in self.repository.list_versions(project_id):
+            label = f"v{version['version_number']} · {version['imported_at'][:19].replace('T', ' ')}"
+            self.version_selector.addItem(label, version["version_id"])
+        selected_index = self.version_selector.findData(selected_version_id)
+        if selected_index >= 0:
+            self.version_selector.setCurrentIndex(selected_index)
+        self.version_selector.blockSignals(False)
+
+    def on_version_selected(self, _index: int) -> None:
+        version_id = self.version_selector.currentData()
+        if not version_id or version_id == self.current_version_id:
+            return
+        version = self.repository.version_details(str(version_id))
+        if not version:
+            return
+        self.current_version_id = str(version["version_id"])
+        self.current_project_id = str(version["project_id"])
+        root = Path(version["workspace_path"])
+        self.load_project(root, str(version["project_name"]))
+        self.populate_chunks(self.current_version_id)
+        self.project_label.setText(f"{version['project_name']} · v{version['version_number']}")
+        self._start_new_conversation()
+        self.refresh_vector_status()
+        self.statusBar().showMessage(f"已切换到 v{version['version_number']}")
+
+    def rescan_current_version(self) -> None:
+        if not self.current_version_id:
+            QMessageBox.information(self, "尚未打开项目", "请先导入项目后再重新扫描。")
+            return
+        self._start_import("rescan", Path(self.current_version_id))
+
+    def show_version_history(self) -> None:
+        if not self.current_project_id:
+            QMessageBox.information(self, "尚未打开项目", "请先导入项目。")
+            return
+        versions = self.repository.list_versions(self.current_project_id)
+        lines = [
+            f"v{row['version_number']} · {row['status']} · {row['imported_at'][:19].replace('T', ' ')}"
+            for row in versions
+        ]
+        QMessageBox.information(self, "版本历史", "\n".join(lines) or "暂无版本记录")
+
+    def show_failed_files(self, version_id: str) -> None:
+        failed = self.repository.list_failed_files(version_id)
+        if not failed:
+            return
+        preview = "\n".join(
+            f"{row['relative_path']}：{row['error_message'] or '解析失败'}" for row in failed[:10]
+        )
+        suffix = "\n…仅显示前 10 项" if len(failed) > 10 else ""
+        QMessageBox.warning(self, "部分文件未成功解析", preview + suffix)
 
     def populate_chunks(self, version_id: str) -> None:
         rows = self.repository.list_chunks(version_id)
@@ -615,6 +705,21 @@ class CodeLensWindow(QMainWindow):
         dialog.setWindowTitle("请先配置 Embedding")
         return dialog.exec() == QDialog.DialogCode.Accepted and bool(self._embedding_config()["api_key"])
 
+    def _chat_config(self) -> dict[str, str]:
+        return {
+            "api_key": self.settings.value("chat/key", "").strip(),
+            "base_url": self.settings.value("chat/url", "").strip(),
+            "model": self.settings.value("chat/model", "").strip(),
+        }
+
+    def _has_chat_config(self) -> bool:
+        cfg = self._chat_config()
+        if all(cfg.values()):
+            return True
+        dialog = SettingsDialog(self.settings, self)
+        dialog.setWindowTitle("请先配置 Chat API")
+        return dialog.exec() == QDialog.DialogCode.Accepted and all(self._chat_config().values())
+
     def start_embedding(self) -> None:
         if not self.current_version_id:
             QMessageBox.information(self, "尚未打开项目", "请先导入项目并生成 AST 代码块。")
@@ -673,18 +778,23 @@ class CodeLensWindow(QMainWindow):
             return
         rows = self.repository.list_chunks_by_ids(self.current_version_id, [item.chunk_id for item in results])
         scores = {item.chunk_id: item.score for item in results}
-        self.chunk_table.setRowCount(0)
-        for row in rows:
-            index = self.chunk_table.rowCount(); self.chunk_table.insertRow(index)
-            values = [row["relative_path"], row["language"], row["node_type"], row["symbol_name"] or "（未命名）", str(row["start_line"]), str(row["end_line"]), row["parse_mode"], f"{scores.get(row['chunk_id'], 0.0):.4f}"]
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 0: item.setData(Qt.ItemDataRole.UserRole, row["absolute_path"])
-                self.chunk_table.setItem(index, column, item)
+        self._show_search_results(rows, scores)
         self.chat_history.addItem(QListWidgetItem(f"检索：{question}（返回 {len(rows)} 个代码块）"))
         self.chat_history.scrollToBottom()
         self.question_input.clear()
         self.statusBar().showMessage(f"语义检索完成：返回 {len(rows)} 个结果")
+
+    def _show_search_results(self, rows, scores: dict[str, float]) -> None:
+        self.chunk_table.setRowCount(0)
+        for row in rows:
+            index = self.chunk_table.rowCount()
+            self.chunk_table.insertRow(index)
+            values = [row["relative_path"], row["language"], row["node_type"], row["symbol_name"] or "（未命名）", str(row["start_line"]), str(row["end_line"]), row["parse_mode"], f"{scores.get(row['chunk_id'], 0.0):.4f}"]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, row["absolute_path"])
+                self.chunk_table.setItem(index, column, item)
 
     def on_chunk_selected(self) -> None:
         # 表格选中代码块后，打开文件并把光标定位到起始行。
@@ -758,17 +868,145 @@ class CodeLensWindow(QMainWindow):
 
     def ask_question(self) -> None:
         question = self.question_input.toPlainText().strip()
-        if not question:
+        if not question or not self.current_version_id:
+            return
+        if not self._has_embedding_config() or not self._has_chat_config():
             return
         self.chat_history.addItem(QListWidgetItem(f"我：{question}"))
-        self.chat_history.addItem(QListWidgetItem("系统：问答接口将在后续阶段接入 Embedding 检索和 Chat API。"))
         self.question_input.clear()
         self.chat_history.scrollToBottom()
+        self.answer_button.setEnabled(False)
+        self.answer_button.setText("回答生成中…")
+        self.statusBar().showMessage("正在检索代码并生成带引用的回答…")
+        self.answer_thread = QThread(self)
+        self.answer_worker = AnswerWorker(
+            self.embedding_service,
+            self.vector_service,
+            self.repository,
+            self.chat_service,
+            self.current_version_id,
+            question,
+            self._embedding_config(),
+            self._chat_config(),
+        )
+        self.answer_worker.moveToThread(self.answer_thread)
+        self.answer_thread.started.connect(self.answer_worker.run)
+        self.answer_worker.finished.connect(self._answer_finished)
+        self.answer_worker.failed.connect(self._answer_failed)
+        self.answer_worker.finished.connect(self.answer_thread.quit)
+        self.answer_worker.failed.connect(self.answer_thread.quit)
+        self.answer_thread.finished.connect(self.answer_worker.deleteLater)
+        self.answer_thread.finished.connect(self.answer_thread.deleteLater)
+        self.answer_thread.start()
+
+    def _answer_finished(self, payload: dict) -> None:
+        self.answer_button.setEnabled(True)
+        self.answer_button.setText("问答并引用")
+        if not self.current_project_id:
+            return
+        self._ensure_conversation()
+        now = datetime.now(timezone.utc).isoformat()
+        question_message_id, answer_message_id = str(uuid4()), str(uuid4())
+        self.repository.save_message(question_message_id, self.current_conversation_id, "user", payload["question"], now)
+        self.repository.save_message(answer_message_id, self.current_conversation_id, "assistant", payload["answer"], now)
+        evidence_rows = [
+            (str(uuid4()), answer_message_id, item["chunk_id"], f"[{item['number']}] {item['path']}:{item['start_line']}-{item['end_line']}")
+            for item in payload["evidence"]
+        ]
+        self.repository.save_evidences(evidence_rows)
+        level, reason = evidence_level(payload["average_score"])
+        self.repository.save_evidence_score(str(uuid4()), answer_message_id, payload["average_score"], level, reason)
+        self._show_search_results(payload["rows"], payload["scores"])
+        answer_item = QListWidgetItem(f"系统：{payload['answer']}\n\n证据可信度：{level}（平均相似度 {payload['average_score']:.4f}，{reason}）")
+        self.chat_history.addItem(answer_item)
+        for item in payload["evidence"]:
+            self.chat_history.addItem(QListWidgetItem(
+                f"[{item['number']}] {item['path']}:{item['start_line']}-{item['end_line']} · {item['symbol']} · 相似度 {item['score']:.4f}"
+            ))
+        self.chat_history.scrollToBottom()
+        self.statusBar().showMessage(f"问答完成：引用 {len(payload['evidence'])} 个代码块")
+
+    def _answer_failed(self, message: str) -> None:
+        self.answer_button.setEnabled(True)
+        self.answer_button.setText("问答并引用")
+        self.chat_history.addItem(QListWidgetItem(f"系统：问答失败：{message}"))
+        self.chat_history.scrollToBottom()
+        self.statusBar().showMessage("代码问答失败")
+
+    def _start_new_conversation(self) -> None:
+        self.current_conversation_id = None
+        self.clear_chat()
+
+    def _ensure_conversation(self) -> None:
+        if self.current_conversation_id or not self.current_project_id:
+            return
+        self.current_conversation_id = str(uuid4())
+        self.repository.create_conversation(self.current_conversation_id, self.current_project_id, datetime.now(timezone.utc).isoformat())
 
     def clear_chat(self) -> None:
+        self.current_conversation_id = None
         self.chat_history.clear()
-        self.chat_history.addItem(QListWidgetItem("对话已清空。"))
+        self.chat_history.addItem(QListWidgetItem("对话已清空。提问后将基于检索到的代码块生成带引用的回答。"))
 
+
+
+class AnswerWorker(QObject):
+    """在后台完成查询向量化、检索与 Chat 回答，避免阻塞界面。"""
+
+    finished = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, embedding_service, vector_service, repository, chat_service, version_id, question, embedding_config, chat_config) -> None:
+        super().__init__()
+        self.embedding_service = embedding_service
+        self.vector_service = vector_service
+        self.repository = repository
+        self.chat_service = chat_service
+        self.version_id = version_id
+        self.question = question
+        self.embedding_config = embedding_config
+        self.chat_config = chat_config
+
+    def run(self) -> None:
+        try:
+            dimensions = int(self.embedding_config["dimensions"])
+            query = self.embedding_service.embed_query(
+                self.question,
+                self.embedding_config["api_key"],
+                self.embedding_config["base_url"],
+                self.embedding_config["model"],
+                dimensions,
+            )
+            results = self.vector_service.search(
+                self.version_id,
+                query,
+                int(self.embedding_config["top_k"]),
+                self.embedding_config["model"],
+                dimensions,
+            )
+            rows = self.repository.list_chunks_by_ids(self.version_id, [item.chunk_id for item in results])
+            if not rows:
+                raise RuntimeError("没有检索到可用于回答的代码块")
+            scores = {item.chunk_id: item.score for item in results}
+            context, evidence = build_evidence_context(rows, scores)
+            answer = self.chat_service.answer(
+                self.question,
+                context,
+                self.chat_config["api_key"],
+                self.chat_config["base_url"],
+                self.chat_config["model"],
+            )
+            average_score = sum(item["score"] for item in evidence) / len(evidence)
+            self.finished.emit({
+                "question": self.question,
+                "answer": answer,
+                "rows": rows,
+                "scores": scores,
+                "evidence": evidence,
+                "average_score": average_score,
+            })
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class EmbeddingWorker(QObject):
@@ -816,7 +1054,12 @@ class ImportWorker(QObject):
 
     def run(self) -> None:
         try:
-            version = self.service.import_zip(self.path) if self.source_type == "zip" else self.service.import_directory(self.path)
+            if self.source_type == "zip":
+                version = self.service.import_zip(self.path)
+            elif self.source_type == "rescan":
+                version = self.service.rescan(str(self.path))
+            else:
+                version = self.service.import_directory(self.path)
             self.finished.emit(version)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -833,8 +1076,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
-
-
-
