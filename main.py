@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from PySide6.QtCore import Qt, QSettings, Signal, QThread, QObject, QRect, QSize, QTimer
-from PySide6.QtGui import QAction, QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QPainter
+from PySide6.QtGui import QAction, QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -24,8 +24,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -48,6 +46,7 @@ from app.project_service import ProjectService
 from app.embedding_service import EmbeddingService
 from app.chat_service import ChatService, build_evidence_context, evidence_level
 from app.vector_service import VectorService
+from ui.chat_panel import ChatPanel
 
 
 SUPPORTED_SUFFIXES = {
@@ -439,37 +438,14 @@ class CodeLensWindow(QMainWindow):
         return panel
 
     def _build_chat_panel(self) -> QWidget:
-        panel = QWidget()
-        panel.setObjectName("panel")
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(8, 0, 0, 0)
-        top = QHBoxLayout()
-        top.addWidget(QLabel("代码问答"))
-        top.addStretch()
-        clear = QPushButton("清空")
-        clear.clicked.connect(self.clear_chat)
-        top.addWidget(clear)
-        layout.addLayout(top)
-        self.chat_history = QListWidget()
-        welcome = QListWidgetItem("欢迎使用。导入项目后，可以在这里提问代码结构和实现逻辑。")
-        welcome.setTextAlignment(Qt.AlignmentFlag.AlignLeft)
-        self.chat_history.addItem(welcome)
-        layout.addWidget(self.chat_history, 1)
-        self.question_input = QPlainTextEdit()
-        self.question_input.setFixedHeight(100)
-        self.question_input.setPlaceholderText("例如：这个项目的用户登录流程在哪里实现？")
-        layout.addWidget(self.question_input)
-        buttons = QHBoxLayout()
-        buttons.addWidget(QLabel("输入问题后检索当前版本代码"))
-        buttons.addStretch()
-        ask = QPushButton("语义检索")
-        ask.clicked.connect(self.run_semantic_search)
-        buttons.addWidget(ask)
-        self.answer_button = QPushButton("问答并引用")
-        self.answer_button.clicked.connect(self.ask_question)
-        buttons.addWidget(self.answer_button)
-        layout.addLayout(buttons)
-        return panel
+        # 问答区由独立组件实现：气泡消息、Markdown 回答和可点击证据卡片。
+        self.chat_panel = ChatPanel()
+        self.chat_panel.search_requested.connect(self.run_semantic_search)
+        self.chat_panel.ask_requested.connect(self.ask_question)
+        self.chat_panel.clear_requested.connect(self.clear_chat)
+        self.chat_panel.evidence_activated.connect(self.on_evidence_activated)
+        self.chat_panel.reset_hint("欢迎使用。导入项目后，可以在这里提问代码结构和实现逻辑。")
+        return self.chat_panel
 
     def _apply_style(self) -> None:
         self.setStyleSheet("""
@@ -477,14 +453,19 @@ class CodeLensWindow(QMainWindow):
             QMenuBar { background: #FFFFFF; border-bottom: 1px solid #E5E7EB; padding: 2px; }
             QMenuBar::item { padding: 6px 12px; }
             #panel { background: #F4F7FB; }
-            QTreeWidget, QPlainTextEdit, QListWidget { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 10px; }
-            QTreeWidget, QListWidget { padding: 7px; }
+            QTreeWidget, QPlainTextEdit { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 10px; }
+            QTreeWidget { padding: 7px; }
             QTreeWidget::item { padding: 3px 2px; border-radius: 5px; }
             QTreeWidget::item:selected { background: #E7F0FF; color: #1456B8; }
             QPlainTextEdit { padding: 10px; selection-background-color: #DCEAFF; }
             QPushButton { background: #2563EB; color: white; border: none; border-radius: 7px; padding: 7px 14px; }
             QPushButton:hover { background: #1D4ED8; }
             QPushButton:pressed { background: #1746A2; }
+            QPushButton:disabled { background: #B9C8DA; color: #F1F5F9; }
+            #ghostButton { background: #E8EEF7; color: #4B6381; border: 1px solid #D5E0EE; }
+            #ghostButton:hover { background: #DCE9FA; color: #1D4ED8; }
+            #ghostButton:pressed { background: #CFE0F6; }
+            #ghostButton:disabled { background: #EDF1F7; color: #A2AFC0; border-color: #E2E8F0; }
             #panelToggle { background: #E8EEF7; color: #4B6381; border: 1px solid #D5E0EE; padding: 6px 13px; }
             #panelToggle:hover { background: #DCE9FA; color: #1D4ED8; }
             #panelToggle:checked { background: #2563EB; color: white; border-color: #2563EB; }
@@ -504,6 +485,24 @@ class CodeLensWindow(QMainWindow):
             #sectionTitle { font-size: 14px; font-weight: 600; }
             #mutedLabel { color: #6B7280; }
             #projectBadge { background: #E8F1FF; color: #1D4ED8; border-radius: 12px; padding: 6px 12px; }
+            #chatScroll { background: #F4F7FB; border: none; }
+            #chatFeed, #chatRow, #evidenceGroup { background: transparent; }
+            #chatBubbleUser { background: #2563EB; border-radius: 12px; }
+            #chatBubbleUserText { background: transparent; color: #FFFFFF; }
+            #chatBubbleAssistant { background: #FFFFFF; border: 1px solid #D7E0EA; border-radius: 12px; }
+            #chatBubbleAssistantText { background: transparent; color: #1F2937; }
+            #chatSystemNote { background: transparent; color: #6B7280; }
+            #chatSystemNoteError { background: transparent; color: #B91C1C; }
+            #evidenceCard { background: #F8FAFF; border: 1px solid #D7E0EA; border-radius: 10px; }
+            #evidenceCard:hover { background: #EEF5FF; border-color: #6EA0E8; }
+            #evidenceCard:focus { border-color: #2563EB; }
+            #evidenceBadge { background: #2563EB; color: #FFFFFF; border-radius: 8px; padding: 1px 7px; font-weight: 600; }
+            #evidenceSymbol { background: transparent; color: #17365D; font-weight: 600; }
+            #evidenceScore { background: transparent; color: #6B7280; }
+            #evidencePath { background: transparent; color: #64748B; }
+            #evidenceBar, #busyBar { background: #E2E8F0; border: none; border-radius: 2px; }
+            #evidenceBar::chunk { background: #6EA0E8; border-radius: 2px; }
+            #busyBar::chunk { background: #2563EB; border-radius: 2px; }
         """)
 
     def toggle_panel(self, index: int, visible: bool) -> None:
@@ -764,7 +763,7 @@ class CodeLensWindow(QMainWindow):
         self.statusBar().showMessage("向量化失败")
 
     def run_semantic_search(self) -> None:
-        question = self.question_input.toPlainText().strip()
+        question = self.chat_panel.question_text()
         if not question or not self.current_version_id:
             return
         if not self._has_embedding_config():
@@ -779,10 +778,31 @@ class CodeLensWindow(QMainWindow):
         rows = self.repository.list_chunks_by_ids(self.current_version_id, [item.chunk_id for item in results])
         scores = {item.chunk_id: item.score for item in results}
         self._show_search_results(rows, scores)
-        self.chat_history.addItem(QListWidgetItem(f"检索：{question}（返回 {len(rows)} 个代码块）"))
-        self.chat_history.scrollToBottom()
-        self.question_input.clear()
+        self.chat_panel.add_user(question)
+        if rows:
+            self.chat_panel.add_note(f"语义检索返回 {len(rows)} 个代码块，已按相关度排序。")
+            self.chat_panel.add_evidence(self._evidence_items(rows, scores), title="检索结果（点击定位源码）")
+        else:
+            self.chat_panel.add_note("没有检索到相关代码块，可以换一种问法再试。")
+        self.chat_panel.clear_question()
         self.statusBar().showMessage(f"语义检索完成：返回 {len(rows)} 个结果")
+
+    def _evidence_items(self, rows, scores: dict[str, float], limit: int | None = None) -> list[dict]:
+        """把代码块行和相似度整理成证据卡片需要的数据。"""
+        selected = rows if limit is None else rows[:limit]
+        items = []
+        for number, row in enumerate(selected, 1):
+            items.append({
+                "number": number,
+                "chunk_id": row["chunk_id"],
+                "path": row["relative_path"],
+                "symbol": row["symbol_name"] or "未命名",
+                "start_line": row["start_line"],
+                "end_line": row["end_line"],
+                "score": float(scores.get(row["chunk_id"], 0.0)),
+                "absolute_path": row["absolute_path"],
+            })
+        return items
 
     def _show_search_results(self, rows, scores: dict[str, float]) -> None:
         self.chunk_table.setRowCount(0)
@@ -802,12 +822,45 @@ class CodeLensWindow(QMainWindow):
         if not selected: return
         row = selected[0].row()
         path = Path(self.chunk_table.item(row, 0).data(Qt.ItemDataRole.UserRole))
+        start_line = int(self.chunk_table.item(row, 4).text())
+        end_line = int(self.chunk_table.item(row, 5).text())
+        self._reveal_location(path, start_line, end_line)
+
+    def on_evidence_activated(self, payload: dict) -> None:
+        """点击问答区的证据卡片后，打开对应源码并高亮证据行区间。"""
+        absolute_path = payload.get("absolute_path")
+        if not absolute_path:
+            QMessageBox.information(self, "无法定位源码", "该证据没有关联到本地文件路径。")
+            return
+        path = Path(absolute_path)
+        if not path.is_file():
+            QMessageBox.warning(self, "文件不存在", f"找不到文件：{absolute_path}")
+            return
+        self._reveal_location(path, int(payload.get("start_line") or 1), int(payload.get("end_line") or 0))
+        self.statusBar().showMessage(
+            f"已定位证据 [{payload.get('number', '?')}] {payload.get('path', path.name)}"
+            f":{payload.get('start_line')}-{payload.get('end_line')}"
+        )
+
+    def _reveal_location(self, path: Path, start_line: int, end_line: int = 0) -> None:
+        """打开文件、滚动到起始行并高亮代码块占用的行区间。"""
         self._show_file(path)
-        self.location_label.setText(f"{self._display_path(path)}:{self.chunk_table.item(row, 4).text()}-{self.chunk_table.item(row, 5).text()}")
-        cursor = self.code_view.textCursor()
-        cursor.movePosition(cursor.MoveOperation.Start)
-        cursor.movePosition(cursor.MoveOperation.Down, cursor.MoveMode.MoveAnchor, int(self.chunk_table.item(row, 4).text()) - 1)
+        self.location_label.setText(f"{self._display_path(path)}:{start_line}-{end_line or start_line}")
+        self._select_lines(start_line, end_line)
+
+    def _select_lines(self, start_line: int, end_line: int = 0) -> None:
+        document = self.code_view.document()
+        start_block = document.findBlockByNumber(max(0, start_line - 1))
+        if not start_block.isValid():
+            return
+        cursor = QTextCursor(start_block)
+        if end_line > start_line:
+            last_index = min(end_line - 1, document.blockCount() - 1)
+            end_block = document.findBlockByNumber(max(0, last_index))
+            if end_block.isValid():
+                cursor.setPosition(end_block.position() + max(0, end_block.length() - 1), QTextCursor.MoveMode.KeepAnchor)
         self.code_view.setTextCursor(cursor)
+        self.code_view.ensureCursorVisible()
 
     def load_project(self, root: Path, display_name: str | None = None) -> None:
         self.project_root = root
@@ -867,16 +920,14 @@ class CodeLensWindow(QMainWindow):
         return path.name
 
     def ask_question(self) -> None:
-        question = self.question_input.toPlainText().strip()
+        question = self.chat_panel.question_text()
         if not question or not self.current_version_id:
             return
         if not self._has_embedding_config() or not self._has_chat_config():
             return
-        self.chat_history.addItem(QListWidgetItem(f"我：{question}"))
-        self.question_input.clear()
-        self.chat_history.scrollToBottom()
-        self.answer_button.setEnabled(False)
-        self.answer_button.setText("回答生成中…")
+        self.chat_panel.add_user(question)
+        self.chat_panel.clear_question()
+        self.chat_panel.set_busy(True, "正在检索代码并生成带引用的回答…")
         self.statusBar().showMessage("正在检索代码并生成带引用的回答…")
         self.answer_thread = QThread(self)
         self.answer_worker = AnswerWorker(
@@ -900,8 +951,7 @@ class CodeLensWindow(QMainWindow):
         self.answer_thread.start()
 
     def _answer_finished(self, payload: dict) -> None:
-        self.answer_button.setEnabled(True)
-        self.answer_button.setText("问答并引用")
+        self.chat_panel.set_busy(False)
         if not self.current_project_id:
             return
         self._ensure_conversation()
@@ -917,20 +967,19 @@ class CodeLensWindow(QMainWindow):
         level, reason = evidence_level(payload["average_score"])
         self.repository.save_evidence_score(str(uuid4()), answer_message_id, payload["average_score"], level, reason)
         self._show_search_results(payload["rows"], payload["scores"])
-        answer_item = QListWidgetItem(f"系统：{payload['answer']}\n\n证据可信度：{level}（平均相似度 {payload['average_score']:.4f}，{reason}）")
-        self.chat_history.addItem(answer_item)
+        self.chat_panel.add_assistant(payload["answer"], level, reason, payload["average_score"])
+        rows_by_chunk = {row["chunk_id"]: row for row in payload["rows"]}
+        items = []
         for item in payload["evidence"]:
-            self.chat_history.addItem(QListWidgetItem(
-                f"[{item['number']}] {item['path']}:{item['start_line']}-{item['end_line']} · {item['symbol']} · 相似度 {item['score']:.4f}"
-            ))
-        self.chat_history.scrollToBottom()
+            entry = dict(item)
+            entry["absolute_path"] = rows_by_chunk.get(item["chunk_id"], {}).get("absolute_path", "")
+            items.append(entry)
+        self.chat_panel.add_evidence(items)
         self.statusBar().showMessage(f"问答完成：引用 {len(payload['evidence'])} 个代码块")
 
     def _answer_failed(self, message: str) -> None:
-        self.answer_button.setEnabled(True)
-        self.answer_button.setText("问答并引用")
-        self.chat_history.addItem(QListWidgetItem(f"系统：问答失败：{message}"))
-        self.chat_history.scrollToBottom()
+        self.chat_panel.set_busy(False)
+        self.chat_panel.add_note(f"问答失败：{message}", tone="error")
         self.statusBar().showMessage("代码问答失败")
 
     def _start_new_conversation(self) -> None:
@@ -945,8 +994,7 @@ class CodeLensWindow(QMainWindow):
 
     def clear_chat(self) -> None:
         self.current_conversation_id = None
-        self.chat_history.clear()
-        self.chat_history.addItem(QListWidgetItem("对话已清空。提问后将基于检索到的代码块生成带引用的回答。"))
+        self.chat_panel.reset_hint("对话已清空。提问后将基于检索到的代码块生成带引用的回答。")
 
 
 
