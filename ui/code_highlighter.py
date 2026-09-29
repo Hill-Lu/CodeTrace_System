@@ -14,7 +14,7 @@ from pathlib import Path
 from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
 
 
-IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+IDENTIFIER = re.compile(r"[^\W\d]\w*")
 NUMBER = re.compile(
     r"(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?\d+)?)"
     r"[uUlLfFdDmM]*"
@@ -274,6 +274,10 @@ class CodeHighlighter(QSyntaxHighlighter):
         theme = theme or HighlightTheme()
         self.language = ""
         self.rules = LANGUAGES["plain"]
+        self.set_theme(theme)
+        self.set_language(language)
+
+    def set_theme(self, theme: HighlightTheme) -> None:
         self._keyword_format = _format(theme.keyword, bold=True)
         self._builtin_format = _format(theme.builtin)
         self._definition_format = _format(theme.definition, bold=True)
@@ -281,7 +285,7 @@ class CodeHighlighter(QSyntaxHighlighter):
         self._comment_format = _format(theme.comment, italic=True)
         self._number_format = _format(theme.number)
         self._decorator_format = _format(theme.decorator)
-        self.set_language(language)
+        self.rehighlight()
 
     def set_language(self, language: str) -> None:
         language = (language or "plain").lower()
@@ -352,6 +356,9 @@ class CodeHighlighter(QSyntaxHighlighter):
 
             if char.isdigit() and not (index and (text[index - 1].isalnum() or text[index - 1] == "_")):
                 match = NUMBER.match(text, index)
+                if match is None:
+                    index += 1
+                    continue
                 end = match.end()
                 self.setFormat(index, end - index, self._number_format)
                 index = end
@@ -359,6 +366,9 @@ class CodeHighlighter(QSyntaxHighlighter):
 
             if char.isalpha() or char == "_":
                 match = IDENTIFIER.match(text, index)
+                if match is None:
+                    index += 1
+                    continue
                 end = match.end()
                 word = match.group(0)
                 if expect_name:

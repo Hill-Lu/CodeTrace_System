@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, QSettings, Signal, QThread, QObject, QRect, QSize, QTimer
+from PySide6.QtCore import Qt, QSettings, QRect, QSize, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -43,13 +43,18 @@ from app.embedding_service import EmbeddingService
 from app.chat_service import ChatService, build_evidence_context, evidence_level
 from app.vector_service import VectorService
 from ui.chat_panel import ChatPanel
-from ui.code_highlighter import CodeHighlighter, language_for_path
+from ui.code_highlighter import CodeHighlighter, HighlightTheme, language_for_path
 from ui.failed_files_dialog import FailedFilesDialog
 from ui.app_header import AppHeader
 from ui.icons import icon
 from ui.settings_dialog import SettingsDialog
-from ui.task_progress import ProgressPanel, TaskCancelled
-from ui.theme import ACCENT, APP_STYLESHEET
+from ui.task_progress import ProgressPanel
+from ui.theme import ACCENT, apply_application_theme, current_colors, load_theme, SYNTAX_LABELS
+from ui.appearance_dialog import AppearanceDialog
+from ui.quick_start import QuickStartDialog, should_show_guide
+from ui.notice_dialog import NoticeDialog
+from app.task_control import TaskController
+from app import workflows
 
 
 SUPPORTED_SUFFIXES = {
@@ -68,6 +73,7 @@ def section_heading(text: str, icon_name: str) -> QWidget:
     badge = QLabel()
     badge.setObjectName("sectionIcon")
     badge.setPixmap(icon(icon_name, ACCENT, 15).pixmap(15, 15))
+    badge.setProperty("themeIcon", icon_name)
     badge.setFixedSize(15, 15)
     layout.addWidget(badge)
     label = QLabel(text)
@@ -129,7 +135,7 @@ class CodeEditor(QPlainTextEdit):
     def paint_line_number_area(self, event) -> None:
         painter = QPainter(self.line_number_area)
         painter.setFont(self.font())
-        painter.fillRect(event.rect(), QColor("#F1F5F9"))
+        painter.fillRect(event.rect(), QColor(current_colors()["raised"]))
         block = self.firstVisibleBlock()
         block_number = block.blockNumber()
         top = int(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
@@ -138,7 +144,7 @@ class CodeEditor(QPlainTextEdit):
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
                 number = str(block_number + 1)
-                painter.setPen(QColor("#64748B"))
+                painter.setPen(QColor(current_colors()["muted"]))
                 painter.drawText(0, top, self.line_number_area.width() - 8, number_format.height(), Qt.AlignmentFlag.AlignRight, number)
             block = block.next()
             top = bottom
@@ -161,29 +167,33 @@ class CodeLensWindow(QMainWindow):
         self.embedding_service = EmbeddingService()
         self.chat_service = ChatService()
         self.vector_service = VectorService(app_data, self.repository)
-        self.embedding_thread: QThread | None = None
-        self.embedding_worker: EmbeddingWorker | None = None
         self.current_version_id: str | None = None
         self.current_project_id: str | None = None
         self.current_conversation_id: str | None = None
-        self.answer_thread: QThread | None = None
-        self.answer_worker: AnswerWorker | None = None
+        self._answer_busy = False
+        self.tasks = TaskController(self)
+        self._closing = False
+        self._guide_dialog: QuickStartDialog | None = None
         self.project_display_name = ""
         # 记录每个工作区被手动调整或隐藏前的宽度，重新显示时按原宽度还原。
         self._panel_widths: dict[int, int] = {}
         self._failed_version_id: str | None = None
         self._active_task: str | None = None
-        self.import_thread: QThread | None = None
-        self.import_worker: ImportWorker | None = None
         self.setWindowTitle("基于 AST 分块的多语言代码语义检索与可追溯问答系统")
         self.resize(1440, 900)
         self.setMinimumSize(1080, 680)
+        self._task_actions = []
         self._build_menu()
         self._build_ui()
         self._apply_style()
         self._restore_layout()
+        self.tasks.state_changed.connect(self._task_state_changed)
+        self.tasks.event.connect(self._task_event)
+        self.tasks.result.connect(self._task_result)
+        self.tasks.shutdown_ready.connect(self.close)
+        self.chat_panel.stop_requested.connect(self.cancel_current_task)
         self.statusBar().showMessage("请选择一个项目目录开始")
-        QTimer.singleShot(0, self.maybe_show_embedding_wizard)
+        QTimer.singleShot(0, self.maybe_show_guide)
 
     def _build_menu(self) -> None:
         menu = self.menuBar().addMenu("项目")
@@ -217,6 +227,12 @@ class CodeLensWindow(QMainWindow):
         settings_action.setIcon(icon("sparkle", "#46566E"))
         settings_action.triggered.connect(self.open_settings)
         settings_menu.addAction(settings_action)
+        self._task_actions.extend([open_action, zip_action, vector_action, rescan_action, settings_action])
+        appearance_action = self.menuBar().addAction("外观与主题")
+        appearance_action.triggered.connect(self.open_appearance)
+        guide_action = self.menuBar().addAction("新手指南")
+        guide_action.setShortcut("F1")
+        guide_action.triggered.connect(self.open_guide)
 
     def _build_ui(self) -> None:
         self.setStatusBar(QStatusBar(self))
@@ -284,6 +300,7 @@ class CodeLensWindow(QMainWindow):
         heading.addWidget(section_heading("项目文件", "folder"))
         heading.addStretch()
         open_button = QPushButton(icon("folder", "#FFFFFF", 15), " 导入")
+        self.open_button = open_button
         open_button.setMenu(self._project_menu())
         heading.addWidget(open_button)
         layout.addLayout(heading)
@@ -297,6 +314,7 @@ class CodeLensWindow(QMainWindow):
         self.version_selector.currentIndexChanged.connect(self.on_version_selected)
         version_row.addWidget(self.version_selector, 1)
         rescan_button = QPushButton("重新扫描")
+        self.rescan_button = rescan_button
         rescan_button.setObjectName("ghostButton")
         rescan_button.setIcon(icon("refresh", "#46566E", 15))
         rescan_button.clicked.connect(self.rescan_current_version)
@@ -399,12 +417,20 @@ class CodeLensWindow(QMainWindow):
         self.chat_panel.ask_requested.connect(self.ask_question)
         self.chat_panel.clear_requested.connect(self.clear_chat)
         self.chat_panel.evidence_activated.connect(self.on_evidence_activated)
-        self.chat_panel.reset_hint("欢迎使用。导入项目后，可以在这里提问代码结构和实现逻辑。")
+        self.chat_panel.reset_hint("欢迎使用。初次使用可点击顶部“新手指南”或按 F1。导入项目后，可以在这里提问代码结构和实现逻辑。")
         return self.chat_panel
 
     def _apply_style(self) -> None:
-        # 样式集中在 ui/theme.py，便于统一调整配色。
-        self.setStyleSheet(APP_STYLESHEET)
+        self._apply_theme(load_theme(self.settings))
+
+    def _apply_theme(self, theme) -> None:
+        apply_application_theme(QApplication.instance(), theme)
+        colors = current_colors()
+        self.highlighter.set_theme(HighlightTheme(**{key: colors[key] for key in SYNTAX_LABELS}))
+        self.code_view.line_number_area.update()
+
+    def open_appearance(self) -> None:
+        AppearanceDialog(self.settings, self._apply_theme, self).exec()
 
     def toggle_panel(self, index: int, visible: bool) -> None:
         """显示或隐藏工作区，并按用户上次调整的宽度还原。"""
@@ -484,16 +510,31 @@ class CodeLensWindow(QMainWindow):
             self.code_splitter.restoreState(code_state)
         self._on_splitter_moved(0, 0)
 
-    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+    def closeEvent(self, event) -> None:
+        if self.tasks.busy:
+            event.ignore()
+            self._closing = True
+            self.tasks.shutdown()
+            self.statusBar().showMessage("正在停止任务并安全退出，请稍候…")
+            return
+        self._closing = True
+        # 顶层 QDialog 不会随父窗口 close 自动关闭；先结束其模态循环。
+        for dialog in self.findChildren(QDialog):
+            if dialog.isVisible():
+                dialog.reject()
         self._save_layout()
         super().closeEvent(event)
 
     def open_project(self) -> None:
+        if not self.tasks.available:
+            return
         path = QFileDialog.getExistingDirectory(self, "选择项目目录")
         if path:
             self._start_import("directory", Path(path))
 
     def import_zip(self) -> None:
+        if not self.tasks.available:
+            return
         path, _ = QFileDialog.getOpenFileName(self, "导入 ZIP 项目", "", "ZIP 文件 (*.zip)")
         if path:
             self._start_import("zip", Path(path))
@@ -508,25 +549,12 @@ class CodeLensWindow(QMainWindow):
         return menu
 
     def _start_import(self, source_type: str, path: Path) -> None:
-        # 导入放在后台线程中执行，避免扫描大型项目时冻结界面。
+        if not self.tasks.available:
+            return
         titles = {"zip": "正在导入 ZIP 项目", "rescan": "正在重新扫描当前版本"}
-        self._set_active_task("import")
         self.progress_panel.start(titles.get(source_type, "正在导入项目目录"))
         self.statusBar().showMessage("准备导入项目…")
-        self.import_thread = QThread(self)
-        self.import_worker = ImportWorker(self.project_service, source_type, path)
-        self.import_worker.moveToThread(self.import_thread)
-        self.import_thread.started.connect(self.import_worker.run)
-        self.import_worker.finished.connect(self._import_finished)
-        self.import_worker.progress.connect(self._import_progress)
-        self.import_worker.failed.connect(self._import_failed)
-        self.import_worker.cancelled.connect(self._import_cancelled)
-        self.import_worker.finished.connect(self.import_thread.quit)
-        self.import_worker.failed.connect(self.import_thread.quit)
-        self.import_worker.cancelled.connect(self.import_thread.quit)
-        self.import_thread.finished.connect(self.import_worker.deleteLater)
-        self.import_thread.finished.connect(self.import_thread.deleteLater)
-        self.import_thread.start()
+        self.tasks.start("import", lambda token, emit: workflows.import_project(self.project_service, source_type, path, token, emit))
 
     def _import_progress(self, stage: str, current: int, total: int) -> None:
         """在主线程更新进度面板和状态文字。"""
@@ -536,7 +564,6 @@ class CodeLensWindow(QMainWindow):
         )
 
     def _import_finished(self, version) -> None:
-        self._set_active_task(None)
         # 导入完成后刷新项目树、版本标签和 SQLite 中的代码块列表。
         self.current_version_id = version.version_id
         self.current_project_id = version.project_id
@@ -553,48 +580,57 @@ class CodeLensWindow(QMainWindow):
         self.progress_panel.finish(status, failed_count=version.failed_count)
 
     def _import_failed(self, message: str) -> None:
-        self._set_active_task(None)
         self.progress_panel.fail(f"导入失败：{message}")
-        QMessageBox.critical(self, "导入失败", message)
+        if not self._closing:
+            QMessageBox.critical(self, "导入失败", message)
         self.statusBar().showMessage("项目导入失败")
 
     def _import_cancelled(self, message: str) -> None:
-        self._set_active_task(None)
-        removed = self._discard_unfinished_versions()
-        detail = f"，已清理 {removed} 条未完成的版本记录" if removed else ""
-        self.progress_panel.cancel_done(f"{message}{detail}")
-        self.statusBar().showMessage("导入已取消")
+        self.progress_panel.cancel_done(message)
+        self.statusBar().showMessage("导入已停止")
 
-    def _discard_unfinished_versions(self) -> int:
-        """删除取消导入时留下的 scanning 版本，避免下次导入复用到空版本。"""
-        with self.repository.connection() as conn:
-            rows = conn.execute("SELECT version_id FROM project_versions WHERE status='scanning'").fetchall()
-            for row in rows:
-                conn.execute("DELETE FROM project_versions WHERE version_id=?", (row["version_id"],))
-        return len(rows)
+    def _task_state_changed(self) -> None:
+        busy = not self.tasks.available
+        self._active_task = self.tasks.kind
+        self._answer_busy = self.tasks.busy and self.tasks.kind == "answer"
+        for action in self._task_actions:
+            action.setEnabled(not busy)
+        for widget in (self.open_button, self.rescan_button, self.embed_button, self.version_selector):
+            widget.setEnabled(not busy)
+        self.chat_panel.set_task_state(self.tasks.kind, self.tasks.state, busy)
+        stopping = self.tasks.state in {"stopping", "exiting"}
+        self.progress_panel.cancel_button.setEnabled(busy and not stopping)
+        text = "● 正在退出" if self.tasks.state == "exiting" else "● 正在停止" if stopping else "● 运行中" if busy else "● 就绪"
+        self.status_dot.setText(text)
+        self.status_dot.setProperty("busy", busy)
+        self.status_dot.style().unpolish(self.status_dot)
+        self.status_dot.style().polish(self.status_dot)
+
+    def _task_event(self, kind, name, payload):
+        if name == "text" and kind == "answer":
+            self._answer_delta(payload)
+        elif name == "progress" and kind == "import":
+            self._import_progress(*payload)
+        elif name == "progress" and kind == "embedding":
+            self._embedding_progress(*payload)
+
+    def _task_result(self, kind, status, payload):
+        if kind == "connection":
+            return  # 设置对话框负责展示连接测试结果。
+        handlers = {
+            "import": (self._import_finished, self._import_failed, self._import_cancelled),
+            "embedding": (self._embedding_finished, self._embedding_failed, self._embedding_cancelled),
+            "answer": (self._answer_finished, self._answer_failed, self._answer_cancelled),
+            "search": (self._search_finished, self._search_failed, self._search_cancelled),
+        }
+        handlers[kind][{"success": 0, "failed": 1, "cancelled": 2}[status]](payload)
 
     def cancel_current_task(self) -> None:
-        """取消正在进行的导入或向量化任务。"""
-        if self._active_task == "import" and self.import_worker is not None:
-            self.import_worker.cancel()
-            message = "正在取消导入…"
-        elif self._active_task == "embedding" and self.embedding_worker is not None:
-            self.embedding_worker.cancel()
-            message = "正在取消向量化…"
-        else:
-            return
-        self.progress_panel.cancel_button.setEnabled(False)
-        self.statusBar().showMessage(message)
-
-    def _set_active_task(self, task: str | None) -> None:
-        """记录当前任务类型，并同步状态栏右侧的状态指示灯。"""
-        self._active_task = task
-        busy = task is not None
-        self.status_dot.setText("● 运行中" if busy else "● 就绪")
-        self.status_dot.setStyleSheet(
-            f"color: {'#2563EB' if busy else '#94A3B8'};"
-            f"background: transparent; font-weight: {'600' if busy else '400'};"
-        )
+        if self.tasks.kind == "answer":
+            self.chat_panel._flush_stream()
+        self.tasks.cancel()
+        if self.tasks.busy:
+            self.statusBar().showMessage("正在停止任务…")
 
     def show_failed_files_for_current(self) -> None:
         version_id = self._failed_version_id or self.current_version_id
@@ -614,6 +650,9 @@ class CodeLensWindow(QMainWindow):
         self.version_selector.blockSignals(False)
 
     def on_version_selected(self, _index: int) -> None:
+        if not self.tasks.available:
+            self.version_selector.setCurrentIndex(self.version_selector.findData(self.current_version_id))
+            return
         version_id = self.version_selector.currentData()
         if not version_id or version_id == self.current_version_id:
             return
@@ -631,6 +670,8 @@ class CodeLensWindow(QMainWindow):
         self.statusBar().showMessage(f"已切换到 v{version['version_number']}")
 
     def rescan_current_version(self) -> None:
+        if not self.tasks.available:
+            return
         if not self.current_version_id:
             QMessageBox.information(self, "尚未打开项目", "请先导入项目后再重新扫描。")
             return
@@ -687,15 +728,56 @@ class CodeLensWindow(QMainWindow):
             "top_k": self.settings.value("embedding/top_k", "8").strip() or "8",
         }
 
-    def maybe_show_embedding_wizard(self) -> None:
-        if self.settings.value("embedding/wizard_seen", "false") == "true":
+    def maybe_show_guide(self) -> None:
+        if should_show_guide(self.settings):
+            self.open_guide()
+
+    def open_guide(self) -> None:
+        if self._guide_dialog is None:
+            self._guide_dialog = QuickStartDialog(self.settings, self._guide_state, self)
+            self._guide_dialog.action_requested.connect(self._guide_action)
+        self._guide_dialog.show()
+        self._guide_dialog.raise_()
+        self._guide_dialog.activateWindow()
+        self._guide_dialog.refresh_state()
+
+    def _guide_state(self) -> dict[str, bool]:
+        embedding = self._embedding_config()
+        chat = self._chat_config()
+        ready = False
+        if self.current_version_id:
+            try:
+                index = self.repository.find_ready_vector_index(
+                    self.current_version_id, embedding["model"], int(embedding["dimensions"]),
+                )
+                ready = bool(index and Path(index["index_path"]).is_file())
+            except ValueError:
+                pass
+        return {
+            "project": bool(self.current_version_id),
+            "embedding": all(embedding[key] for key in ("api_key", "base_url", "model")),
+            "chat": all(chat.values()), "index": ready,
+            "busy": not self.tasks.available,
+        }
+
+    def _guide_action(self, action: str, question: str) -> None:
+        if QuickStartDialog.action_block_reason(action, self._guide_state()):
+            self.open_guide()
             return
-        dialog = SettingsDialog(self.settings, self)
-        dialog.setWindowTitle("首次使用配置向导")
-        dialog.setModal(True)
-        dialog.exec()
+        handlers = {"directory": self.open_project, "zip": self.import_zip,
+                    "settings": self.open_settings, "embedding": self.start_embedding,
+                    "appearance": self.open_appearance}
+        if action == "question":
+            self.panel_buttons[2].setChecked(True)
+            self.chat_panel.input.setPlainText(question)
+            self.chat_panel.input.setFocus()
+            self.statusBar().showMessage("示例问题已填入。可修改后点击语义检索，或按 Enter 生成回答。")
+        elif action in handlers:
+            handlers[action]()
 
     def open_settings(self) -> None:
+        if not self.tasks.available:
+            return
         dialog = SettingsDialog(self.settings, self)
         dialog.settings_saved.connect(self._settings_saved)
         dialog.exec()
@@ -710,6 +792,9 @@ class CodeLensWindow(QMainWindow):
             self.vector_status_label.setText("向量：未配置")
             return
         index = self.repository.find_ready_vector_index(self.current_version_id, cfg["model"], int(cfg["dimensions"]))
+        if not index and self.repository.find_outdated_vector_index(self.current_version_id, cfg["model"], int(cfg["dimensions"])):
+            self.vector_status_label.setText("向量：旧索引需重新生成")
+            return
         self.vector_status_label.setText("向量：已完成" if index and Path(index["index_path"]).is_file() else "向量：未生成")
 
     def _settings_saved(self, _values: dict) -> None:
@@ -739,6 +824,8 @@ class CodeLensWindow(QMainWindow):
         return dialog.exec() == QDialog.DialogCode.Accepted and all(self._chat_config().values())
 
     def start_embedding(self) -> None:
+        if not self.tasks.available:
+            return
         if not self.current_version_id:
             QMessageBox.information(self, "尚未打开项目", "请先导入项目并生成 AST 代码块。")
             return
@@ -755,76 +842,68 @@ class CodeLensWindow(QMainWindow):
             self.refresh_vector_status()
             self.statusBar().showMessage("当前版本已有可用向量索引")
             return
+        if not self.tasks.available:
+            return
+        version_id = self.current_version_id
         self.vector_status_label.setText("向量：生成中")
-        self.embed_button.setEnabled(False)
-        self._set_active_task("embedding")
         self.progress_panel.start("正在生成当前版本向量")
-        self.embedding_thread = QThread(self)
-        self.embedding_worker = EmbeddingWorker(self.embedding_service, self.vector_service, self.repository, self.current_version_id, chunks, cfg)
-        self.embedding_worker.moveToThread(self.embedding_thread)
-        self.embedding_thread.started.connect(self.embedding_worker.run)
-        self.embedding_worker.progress.connect(self._embedding_progress)
-        self.embedding_worker.finished.connect(self._embedding_finished)
-        self.embedding_worker.failed.connect(self._embedding_failed)
-        self.embedding_worker.cancelled.connect(self._embedding_cancelled)
-        self.embedding_worker.finished.connect(self.embedding_thread.quit)
-        self.embedding_worker.failed.connect(self.embedding_thread.quit)
-        self.embedding_worker.cancelled.connect(self.embedding_thread.quit)
-        self.embedding_thread.finished.connect(self.embedding_worker.deleteLater)
-        self.embedding_thread.finished.connect(self.embedding_thread.deleteLater)
-        self.embedding_thread.start()
+        self.tasks.start("embedding", lambda token, emit: workflows.embed(
+            self.embedding_service, self.vector_service, version_id, chunks, cfg, token, emit))
 
     def _embedding_progress(self, done: int, total: int) -> None:
         self.progress_panel.update_progress("向量化代码块", done, total)
         self.statusBar().showMessage(f"向量化中：{done}/{total}")
 
     def _embedding_finished(self, index) -> None:
-        self._set_active_task(None)
-        self.embed_button.setEnabled(True)
         self.vector_status_label.setText(f"向量：已完成（{index.chunk_count} 个）")
         message = f"向量索引已生成：{index.chunk_count} 个代码块，维度 {index.dimensions}"
         self.statusBar().showMessage(message)
         self.progress_panel.finish(message)
 
     def _embedding_failed(self, message: str) -> None:
-        self._set_active_task(None)
-        self.embed_button.setEnabled(True)
         self.vector_status_label.setText("向量：失败")
         self.progress_panel.fail(f"向量化失败：{message}")
-        QMessageBox.critical(self, "向量化失败", message)
+        if not self._closing:
+            QMessageBox.critical(self, "向量化失败", message)
         self.statusBar().showMessage("向量化失败")
 
     def _embedding_cancelled(self, message: str) -> None:
-        self._set_active_task(None)
-        self.embed_button.setEnabled(True)
-        self.vector_status_label.setText("向量：未生成")
+        self.refresh_vector_status()
         self.progress_panel.cancel_done(message)
         self.statusBar().showMessage("向量化已取消")
 
     def run_semantic_search(self) -> None:
+        if not self.tasks.available:
+            return
         question = self.chat_panel.question_text()
-        if not question or not self.current_version_id:
+        if not question or not self.current_version_id or not self._has_embedding_config():
             return
-        if not self._has_embedding_config():
+        if not self.tasks.available:
             return
-        cfg = self._embedding_config()
-        try:
-            query_vector = self.embedding_service.embed_query(question, cfg["api_key"], cfg["base_url"], cfg["model"], int(cfg["dimensions"]))
-            results = self.vector_service.search(self.current_version_id, query_vector, int(cfg["top_k"]), cfg["model"], int(cfg["dimensions"]))
-        except Exception as exc:
-            QMessageBox.warning(self, "语义检索失败", str(exc))
-            return
-        rows = self.repository.list_chunks_by_ids(self.current_version_id, [item.chunk_id for item in results])
-        scores = {item.chunk_id: item.score for item in results}
-        self._show_search_results(rows, scores)
+        cfg, version_id = self._embedding_config(), self.current_version_id
         self.chat_panel.add_user(question)
+        self.chat_panel.clear_question()
+        self.statusBar().showMessage("正在检索代码…")
+        self.tasks.start("search", lambda token, emit: workflows.search(
+            self.embedding_service, self.vector_service, self.repository, version_id, question, cfg, token))
+
+    def _search_finished(self, payload):
+        rows, scores = payload["rows"], payload["scores"]
+        self._show_search_results(rows, scores)
         if rows:
             self.chat_panel.add_note(f"语义检索返回 {len(rows)} 个代码块，已按相关度排序。")
             self.chat_panel.add_evidence(self._evidence_items(rows, scores), title="检索结果（点击定位源码）")
         else:
             self.chat_panel.add_note("没有检索到相关代码块，可以换一种问法再试。")
-        self.chat_panel.clear_question()
         self.statusBar().showMessage(f"语义检索完成：返回 {len(rows)} 个结果")
+
+    def _search_failed(self, message):
+        self.chat_panel.add_note(f"检索失败：{message}", tone="error")
+        self.statusBar().showMessage("语义检索失败")
+
+    def _search_cancelled(self, message):
+        self.chat_panel.add_note("检索已停止")
+        self.statusBar().showMessage("检索已停止")
 
     def _evidence_items(self, rows, scores: dict[str, float], limit: int | None = None) -> list[dict]:
         """把代码块行和相似度整理成证据卡片需要的数据。"""
@@ -1029,55 +1108,55 @@ class CodeLensWindow(QMainWindow):
         return path.name
 
     def ask_question(self) -> None:
+        if not self.tasks.available:
+            return
         question = self.chat_panel.question_text()
-        if not question or not self.current_version_id:
+        if not question:
             return
-        if not self._has_embedding_config() or not self._has_chat_config():
+        if not self.current_project_id or not self.current_version_id:
+            NoticeDialog("请先导入项目文件", self).exec()
             return
+        if not self._has_embedding_config() or not self._has_chat_config() or not self.tasks.available:
+            return
+        embedding_config, chat_config = self._embedding_config(), self._chat_config()
+        version_id = self.current_version_id
         self.chat_panel.add_user(question)
         self.chat_panel.clear_question()
-        self.chat_panel.set_busy(True, "正在检索代码并生成带引用的回答…")
         self.statusBar().showMessage("正在检索代码并生成带引用的回答…")
-        self.answer_thread = QThread(self)
-        self.answer_worker = AnswerWorker(
-            self.embedding_service,
-            self.vector_service,
-            self.repository,
-            self.chat_service,
-            self.current_version_id,
-            question,
-            self._embedding_config(),
-            self._chat_config(),
-        )
-        self.answer_worker.moveToThread(self.answer_thread)
-        self.answer_thread.started.connect(self.answer_worker.run)
-        self.answer_worker.finished.connect(self._answer_finished)
-        self.answer_worker.failed.connect(self._answer_failed)
-        self.answer_worker.finished.connect(self.answer_thread.quit)
-        self.answer_worker.failed.connect(self.answer_thread.quit)
-        self.answer_thread.finished.connect(self.answer_worker.deleteLater)
-        self.answer_thread.finished.connect(self.answer_thread.deleteLater)
-        self.answer_thread.start()
+        self.tasks.start("answer", lambda token, emit: workflows.answer(
+            self.embedding_service, self.vector_service, self.repository, self.chat_service,
+            version_id, question, embedding_config, chat_config, token, emit))
+
+    def _answer_delta(self, text: str) -> None:
+        self.chat_panel.append_stream(text)
+        self.statusBar().showMessage("正在生成回答…")
+
+    def _answer_cancelled(self, message):
+        self.chat_panel.stop_stream()
+        self.statusBar().showMessage("回答已停止，未保存")
 
     def _answer_finished(self, payload: dict) -> None:
-        self.chat_panel.set_busy(False)
         if not self.current_project_id:
             return
-        self._ensure_conversation()
+        if self.tasks.token is not None and self.tasks.token.cancelled:
+            self._answer_cancelled("任务已停止")
+            return
+        conversation_id = self.current_conversation_id or str(uuid4())
         now = datetime.now(timezone.utc).isoformat()
-        question_message_id, answer_message_id = str(uuid4()), str(uuid4())
-        self.repository.save_message(question_message_id, self.current_conversation_id, "user", payload["question"], now)
-        self.repository.save_message(answer_message_id, self.current_conversation_id, "assistant", payload["answer"], now)
-        evidence_rows = [
-            (str(uuid4()), answer_message_id, item["chunk_id"], f"[{item['number']}] {item['path']}:{item['start_line']}-{item['end_line']}")
-            for item in payload["evidence"]
-        ]
-        self.repository.save_evidences(evidence_rows)
         level, reason = evidence_level(payload["average_score"])
-        self.repository.save_evidence_score(str(uuid4()), answer_message_id, payload["average_score"], level, reason)
+        try:
+            self.repository.save_completed_answer(
+                conversation_id, self.current_project_id, payload["question"], payload["answer"],
+                payload["evidence"], payload["average_score"], level, reason, now,
+            )
+        except Exception as exc:
+            self.chat_panel.fail_stream(f"回答已生成，但保存失败（{type(exc).__name__}），请重新提问")
+            self.statusBar().showMessage("回答保存失败，未写入问答记录")
+            return
+        self.current_conversation_id = conversation_id
         self._show_search_results(payload["rows"], payload["scores"])
-        self.chat_panel.add_assistant(payload["answer"], level, reason, payload["average_score"])
-        rows_by_chunk = {row["chunk_id"]: row for row in payload["rows"]}
+        self.chat_panel.finish_stream(payload["answer"], level, reason, payload["average_score"])
+        rows_by_chunk = {row["chunk_id"]: dict(row) for row in payload["rows"]}
         items = []
         for item in payload["evidence"]:
             entry = dict(item)
@@ -1087,13 +1166,12 @@ class CodeLensWindow(QMainWindow):
         self.statusBar().showMessage(f"问答完成：引用 {len(payload['evidence'])} 个代码块")
 
     def _answer_failed(self, message: str) -> None:
-        self.chat_panel.set_busy(False)
-        self.chat_panel.add_note(f"问答失败：{message}", tone="error")
-        self.statusBar().showMessage("代码问答失败")
+        self.chat_panel.fail_stream(message)
+        self.statusBar().showMessage("回答未完成，未保存；可重新提问")
 
     def _start_new_conversation(self) -> None:
         self.current_conversation_id = None
-        self.clear_chat()
+        self.chat_panel.reset_hint("对话已清空。提问后将基于检索到的代码块生成带引用的回答。")
 
     def _ensure_conversation(self) -> None:
         if self.current_conversation_id or not self.current_project_id:
@@ -1102,152 +1180,11 @@ class CodeLensWindow(QMainWindow):
         self.repository.create_conversation(self.current_conversation_id, self.current_project_id, datetime.now(timezone.utc).isoformat())
 
     def clear_chat(self) -> None:
+        if not self.tasks.available:
+            return
         self.current_conversation_id = None
         self.chat_panel.reset_hint("对话已清空。提问后将基于检索到的代码块生成带引用的回答。")
 
-
-
-class AnswerWorker(QObject):
-    """在后台完成查询向量化、检索与 Chat 回答，避免阻塞界面。"""
-
-    finished = Signal(dict)
-    failed = Signal(str)
-
-    def __init__(self, embedding_service, vector_service, repository, chat_service, version_id, question, embedding_config, chat_config) -> None:
-        super().__init__()
-        self.embedding_service = embedding_service
-        self.vector_service = vector_service
-        self.repository = repository
-        self.chat_service = chat_service
-        self.version_id = version_id
-        self.question = question
-        self.embedding_config = embedding_config
-        self.chat_config = chat_config
-
-    def run(self) -> None:
-        try:
-            dimensions = int(self.embedding_config["dimensions"])
-            query = self.embedding_service.embed_query(
-                self.question,
-                self.embedding_config["api_key"],
-                self.embedding_config["base_url"],
-                self.embedding_config["model"],
-                dimensions,
-            )
-            results = self.vector_service.search(
-                self.version_id,
-                query,
-                int(self.embedding_config["top_k"]),
-                self.embedding_config["model"],
-                dimensions,
-            )
-            rows = self.repository.list_chunks_by_ids(self.version_id, [item.chunk_id for item in results])
-            if not rows:
-                raise RuntimeError("没有检索到可用于回答的代码块")
-            scores = {item.chunk_id: item.score for item in results}
-            context, evidence = build_evidence_context(rows, scores)
-            answer = self.chat_service.answer(
-                self.question,
-                context,
-                self.chat_config["api_key"],
-                self.chat_config["base_url"],
-                self.chat_config["model"],
-            )
-            average_score = sum(item["score"] for item in evidence) / len(evidence)
-            self.finished.emit({
-                "question": self.question,
-                "answer": answer,
-                "rows": rows,
-                "scores": scores,
-                "evidence": evidence,
-                "average_score": average_score,
-            })
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class EmbeddingWorker(QObject):
-    """后台生成当前版本向量并创建本地索引。"""
-    finished = Signal(object)
-    failed = Signal(str)
-    cancelled = Signal(str)
-    progress = Signal(int, int)
-
-    def __init__(self, embedding_service, vector_service, repository, version_id, chunks, config) -> None:
-        super().__init__()
-        self.embedding_service = embedding_service
-        self.vector_service = vector_service
-        self.repository = repository
-        self.version_id = version_id
-        self.chunks = chunks
-        self.config = config
-        self._cancelled = False
-
-    def cancel(self) -> None:
-        """由主线程调用，在下一批向量化开始前中断任务。"""
-        self._cancelled = True
-
-    def run(self) -> None:
-        try:
-            batch_size = max(1, min(int(self.config["batch_size"]), 10))
-            self.embedding_service.batch_size = batch_size
-            total = len(self.chunks)
-            results = []
-            # 自己按批驱动，才能在批与批之间检查取消状态；
-            # 索引只在全部完成后才建立，取消不会留下半成品索引。
-            for start in range(0, total, batch_size):
-                if self._cancelled:
-                    self.cancelled.emit(f"已取消向量化，中断时已完成 {len(results)}/{total} 个代码块")
-                    return
-                batch = self.chunks[start:start + batch_size]
-                results.extend(self.embedding_service.embed_chunks(
-                    batch, self.config["api_key"], self.config["base_url"],
-                    self.config["model"], int(self.config["dimensions"])))
-                self.progress.emit(min(start + batch_size, total), total)
-            index = self.vector_service.build_index(
-                self.version_id, results, self.config["model"], int(self.config["dimensions"]))
-            self.finished.emit(index)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-# 后台导入工作对象，避免扫描大型项目时阻塞 Qt 主线程。
-class ImportWorker(QObject):
-    finished = Signal(object)
-    failed = Signal(str)
-    cancelled = Signal(str)
-    progress = Signal(str, int, int)
-
-    def __init__(self, service: ProjectService, source_type: str, path: Path) -> None:
-        super().__init__()
-        self.service, self.source_type, self.path = service, source_type, path
-        self._cancelled = False
-        self.service.progress = self._report_progress
-
-    def cancel(self) -> None:
-        """由主线程调用，在下一次进度回调时中断导入。"""
-        self._cancelled = True
-
-    def _report_progress(self, stage: str, current: int, total: int) -> None:
-        # ProjectService 在解压、扫描和逐文件解析的循环里都会回调进度，
-        # 在这里抛异常即可中断导入；此时版本记录尚未写入文件与代码块。
-        if self._cancelled:
-            raise TaskCancelled("已取消导入")
-        self.progress.emit(stage, current, total)
-
-    def run(self) -> None:
-        try:
-            if self.source_type == "zip":
-                version = self.service.import_zip(self.path)
-            elif self.source_type == "rescan":
-                version = self.service.rescan(str(self.path))
-            else:
-                version = self.service.import_directory(self.path)
-            self.finished.emit(version)
-        except TaskCancelled as exc:
-            self.cancelled.emit(str(exc))
-        except Exception as exc:
-            self.failed.emit(str(exc))
 
 
 def main() -> int:

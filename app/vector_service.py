@@ -26,7 +26,7 @@ class VectorService:
         folder = self.storage_root / "indexes" / project_id / version_id
         return folder / "index.faiss", folder / "vectors.json"
 
-    def build_index(self, version_id: str, embeddings: list[EmbeddingResult], model: str = "text-embedding-v4", dimensions: int = 1024) -> VectorIndex:
+    def build_index(self, version_id: str, embeddings: list[EmbeddingResult], model: str = "text-embedding-v4", dimensions: int = 1024, token=None) -> VectorIndex:
         existing = self.repository.find_ready_vector_index(version_id, model, dimensions)
         if existing and Path(existing["index_path"]).is_file():
             return VectorIndex(existing["index_id"], existing["version_id"], existing["model"], existing["dimensions"], existing["index_path"], existing["chunk_count"], existing["status"], existing["error_message"])
@@ -37,27 +37,52 @@ class VectorService:
         index_id = str(uuid4())
         faiss_path, json_path = self._paths(self.repository.project_id_for_version(version_id), version_id)
         faiss_path.parent.mkdir(parents=True, exist_ok=True)
-        normalized = [_normalize(item.vector) for item in embeddings]
+        staged_faiss = faiss_path.with_name(f"{index_id}.tmp.faiss")
+        staged_json = json_path.with_name(f"{index_id}.tmp.json")
+        backup = None
+        published = False
         try:
-            import faiss
-            import numpy as np
-            index = faiss.IndexFlatIP(dimensions)
-            index.add(np.asarray(normalized, dtype="float32"))
-            faiss.write_index(index, str(faiss_path))
-            index_path = faiss_path
-            if json_path.exists(): json_path.unlink()
-        except (ImportError, RuntimeError, AttributeError):
-            payload = {"dimensions": dimensions, "vectors": normalized}
-            json_path.write_text(json.dumps(payload), encoding="utf-8")
-            index_path = json_path
-        self.repository.create_vector_index(index_id, version_id, model, dimensions, str(index_path), len(embeddings), "building")
-        self.repository.save_embeddings(index_id, [(item.chunk_id, item.chunk_hash, row, dimensions) for row, item in enumerate(embeddings)])
-        self.repository.mark_vector_index(index_id, "ready", None)
-        return VectorIndex(index_id, version_id, model, dimensions, str(index_path), len(embeddings), "ready")
+            if token:
+                token.check()
+            normalized = [_normalize(item.vector) for item in embeddings]
+            try:
+                import faiss
+                import numpy as np
+                index = faiss.IndexFlatIP(dimensions)
+                index.add(np.asarray(normalized, dtype="float32"))
+                faiss.write_index(index, str(staged_faiss))
+                staged, index_path = staged_faiss, faiss_path
+            except (ImportError, RuntimeError, AttributeError):
+                staged_json.write_text(json.dumps({"dimensions": dimensions, "vectors": normalized}), encoding="utf-8")
+                staged, index_path = staged_json, json_path
+            if token:
+                token.check()
+            # 下面是不可中断的短提交区：失败恢复原文件，数据库整组元数据回滚。
+            if index_path.exists():
+                backup = index_path.with_name(f"{index_id}.backup")
+                index_path.replace(backup)
+            try:
+                staged.replace(index_path)
+                published = True
+                self.repository.publish_vector_index(index_id, version_id, model, dimensions, str(index_path), embeddings)
+            except Exception:
+                if published:
+                    index_path.unlink(missing_ok=True)
+                if backup is not None:
+                    backup.replace(index_path)
+                raise
+            if backup is not None:
+                backup.unlink(missing_ok=True)
+            return VectorIndex(index_id, version_id, model, dimensions, str(index_path), len(embeddings), "ready")
+        finally:
+            staged_faiss.unlink(missing_ok=True)
+            staged_json.unlink(missing_ok=True)
 
     def search(self, version_id: str, query_vector: list[float], top_k: int = 8, model: str = "text-embedding-v4", dimensions: int = 1024) -> list[SearchResult]:
         index = self.repository.find_ready_vector_index(version_id, model, dimensions)
         if not index:
+            if self.repository.find_outdated_vector_index(version_id, model, dimensions):
+                raise ValueError("旧索引可能缺少源码内容，请先点击“生成向量”重新生成当前版本索引。")
             raise ValueError("当前版本尚未生成向量，请先点击“生成向量”。")
         query = _normalize(query_vector)
         path = Path(index["index_path"])

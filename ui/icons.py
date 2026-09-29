@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QIcon, QIconEngine, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from .theme import current_colors
 
 
 def _pixmap(name: str, color: str, size: int) -> QPixmap:
@@ -57,6 +58,13 @@ def _pixmap(name: str, color: str, size: int) -> QPixmap:
         path.lineTo(point(8, 21.5))
         path.lineTo(point(12.5, 17))
         painter.drawPath(path)
+    elif name == "robot":
+        painter.drawRoundedRect(_rect(painter, 4, 6, 16, 14, scale), 3 * scale, 3 * scale)
+        painter.drawLine(point(12, 6), point(12, 3.5))
+        painter.drawEllipse(point(12, 2.7), 0.9 * scale, 0.9 * scale)
+        painter.drawEllipse(point(9, 12), 1.1 * scale, 1.1 * scale)
+        painter.drawEllipse(point(15, 12), 1.1 * scale, 1.1 * scale)
+        painter.drawLine(point(9, 16), point(15, 16))
     elif name == "trash":
         painter.drawLine(point(3.5, 6.5), point(20.5, 6.5))
         painter.drawPolyline([point(9, 6.5), point(9, 4), point(15, 4), point(15, 6.5)])
@@ -94,9 +102,27 @@ def _rect(painter: QPainter, x: float, y: float, width: float, height: float, sc
     return QRectF(x * scale, y * scale, width * scale, height * scale)
 
 
+class _ThemedIconEngine(QIconEngine):
+    def __init__(self, name, color):
+        super().__init__()
+        self.name, self.color = name, color
+
+    def clone(self):
+        return _ThemedIconEngine(self.name, self.color)
+
+    def pixmap(self, size, mode, state):
+        colors = current_colors()
+        role = {"#FFFFFF": "on_accent", "#46566E": "muted", "#475569": "muted",
+                "#2563EB": "accent"}.get(self.color.upper())
+        return _pixmap(self.name, colors[role] if role else self.color, min(size.width(), size.height()))
+
+    def paint(self, painter, rect, mode, state):
+        painter.drawPixmap(rect, self.pixmap(rect.size(), mode, state))
+
+
 def icon(name: str, color: str = "#475569", size: int = 16) -> QIcon:
     """按名称生成图标；未知名称返回空图标而不抛异常。"""
-    return QIcon(_pixmap(name, color, size))
+    return QIcon(_ThemedIconEngine(name, color))
 
 
 def logo_pixmap(size: int = 40, start: str = "#2563EB", end: str = "#7C3AED") -> QPixmap:

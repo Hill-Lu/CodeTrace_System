@@ -4,6 +4,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+# 0 表示旧版索引：数据库代码块的源码可能未进入向量化输入。
+EMBEDDING_TEXT_VERSION = 1
+
+
 @dataclass
 class FileRecord:
     """版本中的单个源文件及其扫描、解析状态。"""

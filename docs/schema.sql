@@ -96,7 +96,8 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS vector_indexes (
  index_id TEXT PRIMARY KEY, version_id TEXT NOT NULL, model TEXT NOT NULL, dimensions INTEGER NOT NULL,
  index_path TEXT NOT NULL, chunk_count INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('building','ready','failed')),
- error_message TEXT, created_at TEXT NOT NULL, UNIQUE(version_id, model, dimensions),
+ error_message TEXT, created_at TEXT NOT NULL, text_version INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(version_id, model, dimensions),
  FOREIGN KEY(version_id) REFERENCES project_versions(version_id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS embeddings (

@@ -51,8 +51,12 @@ class ProjectService:
                 if target.exists():
                     shutil.rmtree(target, ignore_errors=True)
                 target.mkdir(parents=True, exist_ok=True)
-                self._safe_extract(archive, target, self.progress)
-                marker.write_text(digest, encoding="ascii")
+                try:
+                    self._safe_extract(archive, target, self.progress)
+                    marker.write_text(digest, encoding="ascii")
+                except Exception:
+                    shutil.rmtree(target, ignore_errors=True)
+                    raise
         workspace = self._project_workspace(target)
         return self._import_workspace(workspace, "zip", str(path), path.stem, project_id)
 
@@ -81,20 +85,27 @@ class ProjectService:
                 conn.execute("DELETE FROM project_versions WHERE version_id=?", (old["version_id"],))
         version = ProjectVersion(str(uuid4()), project_id, project_name, self.repository.next_version_number(project_id), source_type, source_path, str(workspace), content_hash, "scanning", now)
         self.repository.create_version(version)
-        chunks, failed = [], 0
-        for index, file in enumerate(files, 1):
-            file.version_id = version.version_id
-            if file.parse_status == "failed":
-                failed += 1
-            else:
-                try: chunks.extend(self.parser_service.parse_file(file))
-                except Exception as exc:
-                    file.parse_status, file.error_message = "failed", str(exc); failed += 1
-            if self.progress: self.progress(f"解析代码，已生成 {len(chunks)} 个代码块", index, len(files))
-        self.repository.save_records(version, files, chunks)
-        version.status, version.file_count, version.chunk_count = "ready", len(files), len(chunks)
-        version.skipped_count, version.failed_count = skipped, failed
-        return version
+        try:
+            chunks, failed = [], 0
+            for index, file in enumerate(files, 1):
+                file.version_id = version.version_id
+                if file.parse_status == "failed":
+                    failed += 1
+                else:
+                    try: chunks.extend(self.parser_service.parse_file(file))
+                    except Exception as exc:
+                        file.parse_status, file.error_message = "failed", str(exc); failed += 1
+                if self.progress: self.progress(f"解析代码，已生成 {len(chunks)} 个代码块", index, len(files))
+            if self.progress: self.progress("保存代码块", len(files), len(files))
+            self.repository.save_records(version, files, chunks)
+            version.status, version.file_count, version.chunk_count = "ready", len(files), len(chunks)
+            version.skipped_count, version.failed_count = skipped, failed
+            return version
+        except Exception:
+            # 只清理本次任务尚未提交的版本，保留历史与已完成版本。
+            with self.repository.connection() as conn:
+                conn.execute("DELETE FROM project_versions WHERE version_id=? AND status='scanning'", (version.version_id,))
+            raise
 
     @staticmethod
     def _version_from_row(row, reused=False) -> ProjectVersion:
@@ -128,4 +139,8 @@ class ProjectService:
             mode = (info.external_attr >> 16) & 0o170000
             if mode == 0o120000: continue
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(info) as source, destination.open("wb") as output: shutil.copyfileobj(source, output)
+            with archive.open(info) as source, destination.open("wb") as output:
+                while data := source.read(1024 * 1024):
+                    if progress:
+                        progress("解压项目", index, len(members))
+                    output.write(data)

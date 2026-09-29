@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import time
+import asyncio
 from typing import Any, Callable
 
 from .models import CodeChunk, EmbeddingResult
@@ -14,12 +15,15 @@ from .models import CodeChunk, EmbeddingResult
 
 def chunk_text(chunk: Any) -> str:
     """把代码块的路径、语言、符号和源码拼成可检索文本。"""
-    relative_path = getattr(chunk, "relative_path", None) or chunk["relative_path"]
-    language = getattr(chunk, "language", None) or chunk["language"]
-    node_type = getattr(chunk, "node_type", None) or chunk["node_type"]
-    symbol = getattr(chunk, "symbol_name", None) if not isinstance(chunk, dict) else chunk.get("symbol_name")
-    parent = getattr(chunk, "parent_symbol", None) if not isinstance(chunk, dict) else chunk.get("parent_symbol")
-    content = getattr(chunk, "content", None) if not isinstance(chunk, dict) else chunk.get("content")
+    # sqlite3.Row 支持按键读取，但不是 dict，也不提供字段属性。
+    # 统一成映射后读取，避免将数据库中的源码误当作缺失字段。
+    values = vars(chunk) if isinstance(chunk, CodeChunk) else dict(chunk)
+    relative_path = values["relative_path"]
+    language = values["language"]
+    node_type = values["node_type"]
+    symbol = values.get("symbol_name")
+    parent = values.get("parent_symbol")
+    content = values["content"]
     # text-embedding-v4 单条输入最多 8192 Token；AST 块通常较短，这里再加字符上限保护。
     content = (content or "")[:32000]
     return (f"文件路径：{relative_path}\n语言：{language}\n节点类型：{node_type}\n"
@@ -29,8 +33,10 @@ def chunk_text(chunk: Any) -> str:
 class EmbeddingService:
     """负责批量代码块向量化和问题向量化。"""
 
-    def __init__(self, client_factory: Callable[..., Any] | None = None, batch_size: int = 10, retries: int = 2) -> None:
+    def __init__(self, client_factory: Callable[..., Any] | None = None, batch_size: int = 10, retries: int = 2,
+                 async_client_factory: Callable[..., Any] | None = None) -> None:
         self.client_factory = client_factory
+        self.async_client_factory = async_client_factory
         self.batch_size = max(1, min(batch_size, 10))
         self.retries = max(0, retries)
 
@@ -81,3 +87,44 @@ class EmbeddingService:
         if not vectors:
             raise RuntimeError("Embedding 接口没有返回查询向量")
         return vectors[0]
+
+    async def _arequest(self, texts, api_key, base_url, model, dimensions):
+        from openai import AsyncOpenAI
+        factory = self.async_client_factory or AsyncOpenAI
+        client = factory(api_key=api_key, base_url=base_url, timeout=60.0, max_retries=0)
+        try:
+            for attempt in range(self.retries + 1):
+                try:
+                    response = await client.embeddings.create(
+                        model=model, input=texts, dimensions=dimensions, encoding_format="float",
+                    )
+                    data = sorted(response.data, key=lambda item: item.index)
+                    return [list(map(float, item.embedding)) for item in data]
+                except Exception as exc:
+                    if attempt == self.retries:
+                        raise RuntimeError(f"Embedding 接口调用失败：{type(exc).__name__}") from exc
+                    await asyncio.sleep(0.8 * (attempt + 1))
+        finally:
+            await client.close()
+
+    async def aembed_query(self, query, api_key, base_url, model="text-embedding-v4", dimensions=1024):
+        if not query.strip():
+            raise ValueError("检索问题不能为空")
+        vectors = await self._arequest([query], api_key, base_url, model, dimensions)
+        if not vectors:
+            raise RuntimeError("Embedding 接口没有返回查询向量")
+        return vectors[0]
+
+    async def aembed_chunks(self, chunks, api_key, base_url, model="text-embedding-v4", dimensions=1024):
+        if not api_key.strip() or not base_url.strip():
+            raise ValueError("请先配置 Embedding API Key 和接口地址")
+        results = []
+        for start in range(0, len(chunks), self.batch_size):
+            batch = chunks[start:start + self.batch_size]
+            vectors = await self._arequest([chunk_text(item) for item in batch], api_key, base_url, model, dimensions)
+            if len(vectors) != len(batch):
+                raise RuntimeError("Embedding 接口返回数量与请求数量不一致")
+            for item, vector in zip(batch, vectors):
+                values = vars(item) if isinstance(item, CodeChunk) else dict(item)
+                results.append(EmbeddingResult(values["chunk_id"], values["chunk_hash"], vector, model, dimensions))
+        return results

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, QSettings, Qt, QThread, Signal
+from PySide6.QtCore import QSettings, Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -21,6 +21,9 @@ from PySide6.QtWidgets import (
 )
 
 from .icons import icon
+from .theme import set_tone
+from app.task_control import TaskController
+from app.workflows import test_connection
 
 
 # text-embedding-v4 官方支持的向量维度。
@@ -62,58 +65,6 @@ class SecretEdit(QWidget):
         return self.edit.text()
 
 
-class ConnectionTestWorker(QObject):
-    """在后台线程里测试 Chat 或 Embedding 连接。"""
-
-    finished = Signal(bool, str)
-
-    def __init__(self, kind: str, config: dict[str, str]) -> None:
-        super().__init__()
-        self.kind = kind
-        self.config = config
-
-    def _sanitize(self, message: str) -> str:
-        key = self.config.get("api_key", "")
-        if key and key in message:
-            message = message.replace(key, "***")
-        return message
-
-    def run(self) -> None:
-        try:
-            from openai import OpenAI
-        except ImportError:
-            self.finished.emit(False, "未安装 openai 依赖，请先执行 pip install -r requirements.txt")
-            return
-        try:
-            client = OpenAI(
-                api_key=self.config["api_key"],
-                base_url=self.config["base_url"],
-                timeout=30.0,
-                max_retries=0,
-            )
-            if self.kind == "chat":
-                client.chat.completions.create(
-                    model=self.config["model"],
-                    messages=[{"role": "user", "content": "连接测试，请回复 ok"}],
-                )
-                self.finished.emit(True, f"连接成功，模型 {self.config['model']} 可用")
-                return
-            dimensions = int(self.config["dimensions"])
-            response = client.embeddings.create(
-                model=self.config["model"],
-                input=["连接测试"],
-                dimensions=dimensions,
-                encoding_format="float",
-            )
-            actual = len(response.data[0].embedding)
-            if actual != dimensions:
-                self.finished.emit(False, f"接口返回维度 {actual}，与配置的 {dimensions} 不一致")
-            else:
-                self.finished.emit(True, f"连接成功，返回维度 {actual}")
-        except Exception as exc:
-            self.finished.emit(False, self._sanitize(f"{type(exc).__name__}: {exc}")[:300])
-
-
 class SettingsDialog(QDialog):
     """模型与 API 配置对话框。
 
@@ -126,13 +77,16 @@ class SettingsDialog(QDialog):
     def __init__(self, settings: QSettings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.settings = settings
+        self.tasks = getattr(parent, "tasks", None) or TaskController(self)
+        self._test_id = None
+        self._close_pending = False
+        self.tasks.result.connect(self._task_result)
+        self.tasks.settled.connect(self._task_settled)
         self._errors: dict[str, QLabel] = {}
         self._fields: dict[str, QLineEdit] = {}
         self._secrets: dict[str, SecretEdit] = {}
         self._focus_targets: dict[str, QWidget] = {}
         self._test_results: dict[str, QLabel] = {}
-        self._test_thread: QThread | None = None
-        self._test_worker: ConnectionTestWorker | None = None
         self._test_kind: str | None = None
         self._busy = False
 
@@ -345,14 +299,12 @@ class SettingsDialog(QDialog):
         self.status_label.setText(message)
         if not message:
             return
-        self.status_label.setStyleSheet(
-            f"color: {'#B91C1C' if error else '#9A6400'}; background: transparent;"
-        )
+        set_tone(self.status_label, "error" if error else "warning")
 
     # ------------------------------------------------------------------ 动作
 
     def save(self) -> None:
-        if self._busy:
+        if self._busy or not self.tasks.available:
             return
         values = self._collect()
         if not self._validate(values):
@@ -365,18 +317,29 @@ class SettingsDialog(QDialog):
 
     def skip(self) -> None:
         """记录用户暂时跳过配置，后续在需要向量化时再次提示。"""
+        if self._busy or not self.tasks.available:
+            return
         self.settings.setValue("embedding/wizard_seen", "true")
         self.settings.sync()
         self.reject()
 
     def reject(self) -> None:
-        # 连接测试进行中不允许关闭对话框，避免线程对象被提前回收。
         if self._busy:
+            self._close_pending = True
+            self.tasks.cancel()
+            self._set_status("正在停止连接测试，结束后自动关闭…", error=False)
             return
         super().reject()
 
-    def run_connection_test(self, kind: str) -> None:
+    def closeEvent(self, event):
         if self._busy:
+            event.ignore()
+            self.reject()
+            return
+        super().closeEvent(event)
+
+    def run_connection_test(self, kind: str) -> None:
+        if self._busy or not self.tasks.available:
             return
         values = self._collect()
         if not self._validate(values):
@@ -400,38 +363,52 @@ class SettingsDialog(QDialog):
         self._show_test_result(kind, None, "正在测试连接…")
         self._set_busy(True, kind)
         self._test_kind = kind
-        self._test_thread = QThread(self)
-        self._test_worker = ConnectionTestWorker(kind, config)
-        self._test_worker.moveToThread(self._test_thread)
-        self._test_thread.started.connect(self._test_worker.run)
-        self._test_worker.finished.connect(self._on_test_finished)
-        self._test_worker.finished.connect(self._test_thread.quit)
-        self._test_thread.finished.connect(self._test_worker.deleteLater)
-        self._test_thread.finished.connect(self._test_thread.deleteLater)
-        self._test_thread.start()
+        if self.tasks.start("connection", lambda token, emit: test_connection(kind, config)):
+            self._test_id = self.tasks.task_id
+        else:
+            self._set_busy(False, kind)
+
+    def _task_result(self, kind, status, payload):
+        if kind != "connection" or self.tasks.task_id != self._test_id:
+            return
+        message = "连接测试已停止" if status == "cancelled" else str(payload)
+        for secret in self._secrets.values():
+            key = secret.text()
+            if key:
+                message = message.replace(key, "***")
+        self._on_test_finished(status == "success", message[:300])
 
     def _on_test_finished(self, ok: bool, message: str) -> None:
-        kind = self._test_kind or "chat"
+        self._show_test_result(self._test_kind or "chat", ok, message)
+
+    def _task_settled(self, kind):
+        if kind != "connection" or self._test_id is None:
+            return
+        self._test_id = None
+        self._set_busy(False, self._test_kind)
         self._test_kind = None
-        self._set_busy(False, kind)
-        self._show_test_result(kind, ok, message)
+        if self._close_pending:
+            self._close_pending = False
+            self.reject()
 
     def _set_busy(self, busy: bool, kind: str | None = None) -> None:
         self._busy = busy
         for name in ("chat", "embedding"):
             button = getattr(self, f"{name}_test_button")
-            button.setEnabled(not busy)
+            # 禁用当前获得焦点的按钮会让 Qt 自动跳到下一组输入框。
+            # 保留当前测试按钮可聚焦，由 run_connection_test 的 _busy
+            # 守卫阻止重复请求；完成后不主动抢走用户已移动的焦点。
+            button.setEnabled(not busy or name == kind)
             button.setText("测试中…" if busy and name == kind else "测试连接")
-        self.buttons.setEnabled(not busy)
+        for field in self._fields.values():
+            field.setReadOnly(busy)
+        for secret in self._secrets.values():
+            secret.edit.setReadOnly(busy)
+        self.buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(not busy)
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("停止并关闭" if busy else "取消")
         self.skip_button.setEnabled(not busy)
 
     def _show_test_result(self, kind: str, ok: bool | None, message: str) -> None:
         label = self._test_results[kind]
-        if ok is None:
-            color = "#6B7280"
-        elif ok:
-            color = "#0F7B3F"
-        else:
-            color = "#B91C1C"
-        label.setStyleSheet(f"color: {color}; background: transparent;")
+        set_tone(label, "muted" if ok is None else "success" if ok else "error")
         label.setText(message)

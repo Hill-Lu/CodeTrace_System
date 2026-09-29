@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 from contextlib import contextmanager
 
-from .models import CodeChunk, FileRecord, ProjectVersion
+from .models import CodeChunk, FileRecord, ProjectVersion, EMBEDDING_TEXT_VERSION
 
 # 所有建表语句集中在这里，应用启动时会自动执行且不会覆盖已有数据。
 SCHEMA = """
@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS vector_indexes (
  index_id TEXT PRIMARY KEY, version_id TEXT NOT NULL, model TEXT NOT NULL, dimensions INTEGER NOT NULL,
  index_path TEXT NOT NULL, chunk_count INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('building','ready','failed')),
- error_message TEXT, created_at TEXT NOT NULL, UNIQUE(version_id, model, dimensions),
+ error_message TEXT, created_at TEXT NOT NULL, text_version INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(version_id, model, dimensions),
  FOREIGN KEY(version_id) REFERENCES project_versions(version_id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS embeddings (
@@ -61,6 +62,9 @@ class Repository:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as conn:
             conn.executescript(SCHEMA)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(vector_indexes)")}
+            if "text_version" not in columns:
+                conn.execute("ALTER TABLE vector_indexes ADD COLUMN text_version INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -122,7 +126,12 @@ class Repository:
         from datetime import datetime, timezone
         with self.connection() as conn:
             conn.execute("DELETE FROM vector_indexes WHERE version_id=? AND model=? AND dimensions=?", (version_id, model, dimensions))
-            conn.execute("INSERT INTO vector_indexes VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)", (index_id, version_id, model, dimensions, index_path, chunk_count, status, datetime.now(timezone.utc).isoformat()))
+            conn.execute(
+                "INSERT INTO vector_indexes (index_id, version_id, model, dimensions, index_path, "
+                "chunk_count, status, error_message, created_at, text_version) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                (index_id, version_id, model, dimensions, index_path, chunk_count, status,
+                 datetime.now(timezone.utc).isoformat(), EMBEDDING_TEXT_VERSION),
+            )
 
     def save_embeddings(self, index_id: str, rows: Iterable[tuple[str, str, int, int]]) -> None:
         """保存 FAISS 行号到代码块的映射。"""
@@ -131,13 +140,36 @@ class Repository:
         with self.connection() as conn:
             conn.executemany("INSERT INTO embeddings VALUES (?, ?, ?, ?, ?, ?, ?)", [(str(__import__('uuid').uuid4()), index_id, chunk_id, chunk_hash, vector_row, dimensions, now) for chunk_id, chunk_hash, vector_row, dimensions in rows])
 
+    def publish_vector_index(self, index_id, version_id, model, dimensions, index_path, embeddings):
+        from datetime import datetime, timezone
+        from uuid import uuid4
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connection() as conn:
+            conn.execute("DELETE FROM vector_indexes WHERE version_id=? AND model=? AND dimensions=?", (version_id, model, dimensions))
+            conn.execute(
+                "INSERT INTO vector_indexes (index_id, version_id, model, dimensions, index_path, chunk_count, status, created_at, text_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'ready', ?, ?)",
+                (index_id, version_id, model, dimensions, index_path, len(embeddings), now, EMBEDDING_TEXT_VERSION),
+            )
+            conn.executemany("INSERT INTO embeddings VALUES (?, ?, ?, ?, ?, ?, ?)", [
+                (str(uuid4()), index_id, item.chunk_id, item.chunk_hash, row, dimensions, now)
+                for row, item in enumerate(embeddings)
+            ])
+
     def mark_vector_index(self, index_id: str, status: str, error_message: str | None) -> None:
         with self.connection() as conn:
             conn.execute("UPDATE vector_indexes SET status=?, error_message=? WHERE index_id=?", (status, error_message, index_id))
 
     def find_ready_vector_index(self, version_id: str, model: str = "text-embedding-v4", dimensions: int = 1024):
         with self.connection() as conn:
-            return conn.execute("SELECT * FROM vector_indexes WHERE version_id=? AND model=? AND dimensions=? AND status='ready' ORDER BY created_at DESC LIMIT 1", (version_id, model, dimensions)).fetchone()
+            return conn.execute("SELECT * FROM vector_indexes WHERE version_id=? AND model=? AND dimensions=? AND status='ready' AND text_version=? ORDER BY created_at DESC LIMIT 1", (version_id, model, dimensions, EMBEDDING_TEXT_VERSION)).fetchone()
+
+    def find_outdated_vector_index(self, version_id: str, model: str, dimensions: int):
+        with self.connection() as conn:
+            return conn.execute(
+                "SELECT * FROM vector_indexes WHERE version_id=? AND model=? AND dimensions=? "
+                "AND text_version<>? LIMIT 1", (version_id, model, dimensions, EMBEDDING_TEXT_VERSION),
+            ).fetchone()
 
     def embedding_by_row(self, index_id: str, vector_row: int):
         with self.connection() as conn:
@@ -228,3 +260,26 @@ class Repository:
                 "INSERT INTO evidence_scores (score_id, message_id, score, level, reason) VALUES (?, ?, ?, ?, ?)",
                 (score_id, message_id, score, level, reason),
             )
+
+    def save_completed_answer(self, conversation_id: str, project_id: str, question: str,
+                              answer: str, evidence: list[dict], score: float,
+                              level: str, reason: str, created_at: str) -> None:
+        """完整回答、问题和证据原子保存，任何一项失败都回滚。"""
+        from uuid import uuid4
+        if not answer.strip():
+            raise ValueError("不能保存空回答")
+        answer_id = str(uuid4())
+        with self.connection() as conn:
+            conn.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?, ?)",
+                         (conversation_id, project_id, created_at))
+            conn.executemany("INSERT INTO messages VALUES (?, ?, ?, ?, ?)", [
+                (str(uuid4()), conversation_id, "user", question, created_at),
+                (answer_id, conversation_id, "assistant", answer, created_at),
+            ])
+            conn.executemany("INSERT INTO evidences VALUES (?, ?, ?, ?)", [
+                (str(uuid4()), answer_id, item["chunk_id"],
+                 f"[{item['number']}] {item['path']}:{item['start_line']}-{item['end_line']}")
+                for item in evidence
+            ])
+            conn.execute("INSERT INTO evidence_scores VALUES (?, ?, ?, ?, ?)",
+                         (str(uuid4()), answer_id, score, level, reason))

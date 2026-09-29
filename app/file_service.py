@@ -36,8 +36,12 @@ class FileService:
         skipped = 0
         processed = 0
         for folder, dirs, names in os.walk(root, followlinks=False):
+            if progress:
+                progress(processed, skipped)
             dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS and not (Path(folder) / d).is_symlink())
             for name in sorted(names):
+                if progress:
+                    progress(processed, skipped)
                 path = Path(folder) / name
                 if path.is_symlink():
                     skipped += 1

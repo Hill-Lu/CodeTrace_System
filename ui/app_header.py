@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from .icons import logo_pixmap
+from .theme import current_colors
 
 
 PANEL_LABELS = (("项目", 0), ("代码", 1), ("问答", 2))
@@ -72,3 +73,7 @@ class AppHeader(QWidget):
 
     def set_project(self, text: str) -> None:
         self.project_label.setText(text or "未打开项目")
+
+    def refresh_theme(self):
+        colors = current_colors()
+        self.findChild(QLabel, "appLogo").setPixmap(logo_pixmap(42, colors["accent"], colors["accent_hover"]))

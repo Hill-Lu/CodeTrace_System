@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -24,20 +25,11 @@ from PySide6.QtWidgets import (
 )
 
 from .icons import icon
-from .theme import ACCENT
+from .theme import ACCENT, current_colors, set_tone
 
 
 ASK_BUTTON_TEXT = "问答并引用"
 BUSY_BUTTON_TEXT = "回答生成中…"
-
-# 证据可信度的配色：前景色 + 背景色。
-LEVEL_STYLES: dict[str, tuple[str, str]] = {
-    "高": ("#0F7B3F", "#E4F6EA"),
-    "中": ("#9A6400", "#FFF3DA"),
-    "低": ("#B4451F", "#FFE9E0"),
-}
-DEFAULT_LEVEL_STYLE = ("#475569", "#EEF2F7")
-
 
 class _MarkdownView(QTextBrowser):
     """只读、按内容自动撑高、不抢滚轮的 Markdown 视图。"""
@@ -49,19 +41,27 @@ class _MarkdownView(QTextBrowser):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        # 局部样式表会同时作用于内部 viewport，避免被主窗口的浅灰底色覆盖。
-        self.setStyleSheet("background: #FFFFFF; border: none; padding: 0px;")
+        self._markdown = ""
         self.document().setDocumentMargin(0)
+        self.refresh_theme()
+        self.document().contentsChanged.connect(self._sync_height)
+
+    def refresh_theme(self):
+        colors = current_colors()
+        self.setStyleSheet(f"background: {colors['surface']}; color: {colors['text']}; border: none; padding: 0px;")
         self.document().setDefaultStyleSheet(
-            "pre, code { white-space: pre-wrap; background: #F1F5F9; }"
+            f"pre, code {{ white-space: pre-wrap; background: {colors['raised']}; }}"
+            f"a {{ color: {colors['accent']}; }}"
             "pre { padding: 6px; }"
             "p { margin: 0 0 6px 0; }"
             "ul, ol { margin: 0 0 6px 0; }"
             "h1, h2, h3, h4 { margin: 6px 0 4px 0; }"
         )
-        self.document().contentsChanged.connect(self._sync_height)
+        self.setMarkdown(self._markdown)
+        self._sync_height()
 
     def set_markdown(self, text: str) -> None:
+        self._markdown = text
         self.setMarkdown(text)
         self._sync_height()
 
@@ -84,14 +84,21 @@ class _MarkdownView(QTextBrowser):
 
 
 class _QuestionInput(QPlainTextEdit):
-    """支持 Ctrl+Enter 直接提交的问题输入框。"""
+    """Enter 提交问题，Ctrl+Enter 换行。"""
 
     submitted = Signal()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt API name
         is_enter = event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
         if is_enter and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            self.submitted.emit()
+            if not self.isReadOnly():
+                self.insertPlainText("\n")
+            event.accept()
+            return
+        if is_enter and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            if not event.isAutoRepeat():
+                self.submitted.emit()
+            event.accept()
             return
         super().keyPressEvent(event)
 
@@ -104,11 +111,20 @@ class UserBubble(QFrame):
         self.setObjectName("chatBubbleUser")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 9, 12, 9)
-        label = QLabel(text)
-        label.setObjectName("chatBubbleUserText")
-        label.setWordWrap(True)
-        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(label)
+        self.label = QLabel(text)
+        self.label.setObjectName("chatBubbleUserText")
+        self.label.setWordWrap(True)
+        self.label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.label)
+
+    def preferred_width(self, maximum: int) -> int:
+        """短消息贴合文字，长消息达到上限后换行。"""
+        metrics = self.label.fontMetrics()
+        lines = self.label.text().splitlines() or [""]
+        text_width = max(metrics.horizontalAdvance(line.expandtabs(4)) for line in lines)
+        margins = self.layout().contentsMargins()
+        natural = text_width + margins.left() + margins.right() + 2
+        return max(48, min(maximum, natural))
 
 
 class AssistantBubble(QFrame):
@@ -117,6 +133,7 @@ class AssistantBubble(QFrame):
     def __init__(self, markdown: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("chatBubbleAssistant")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(12, 10, 12, 10)
         self._layout.setSpacing(6)
@@ -126,16 +143,13 @@ class AssistantBubble(QFrame):
 
     def set_level(self, level: str, reason: str, average_score: float | None) -> None:
         """在回答下方追加证据可信度徽标和说明。"""
-        foreground, background = LEVEL_STYLES.get(level, DEFAULT_LEVEL_STYLE)
         text = f"证据可信度：{level}"
         if average_score is not None:
             text += f" · 平均相似度 {average_score:.4f}"
         badge = QLabel(text)
         badge.setWordWrap(True)
-        badge.setStyleSheet(
-            f"background: {background}; color: {foreground};"
-            "border-radius: 8px; padding: 5px 9px; font-weight: 600;"
-        )
+        badge.setObjectName("confidenceBadge")
+        set_tone(badge, {"高": "success", "中": "warning", "低": "error"}.get(level, "muted"))
         if reason:
             badge.setToolTip(reason)
         self._layout.addWidget(badge)
@@ -147,24 +161,60 @@ class AssistantBubble(QFrame):
 
 
 class ProgressBubble(QFrame):
-    """生成中的占位气泡，带不确定进度条。"""
+    """生成中的占位气泡，带圆形加载动画。"""
 
     def __init__(self, text: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("chatBubbleAssistant")
-        layout = QVBoxLayout(self)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(7)
-        label = QLabel(text)
-        label.setObjectName("chatBubbleAssistantText")
-        label.setWordWrap(True)
-        layout.addWidget(label)
-        bar = QProgressBar()
-        bar.setObjectName("busyBar")
-        bar.setRange(0, 0)
-        bar.setTextVisible(False)
-        bar.setFixedHeight(4)
-        layout.addWidget(bar)
+        layout.setSpacing(8)
+        self.spinner = _Spinner()
+        layout.addWidget(self.spinner, 0, Qt.AlignmentFlag.AlignTop)
+        self.label = QLabel(text)
+        self.label.setObjectName("chatBubbleAssistantText")
+        self.label.setWordWrap(True)
+        layout.addWidget(self.label, 1, Qt.AlignmentFlag.AlignTop)
+
+    def preferred_width(self, maximum: int) -> int:
+        """等待提示保持紧凑，并在窄窗口中自动收缩。"""
+        margins = self.layout().contentsMargins()
+        text_width = self.label.fontMetrics().horizontalAdvance(self.label.text())
+        natural = text_width + margins.left() + margins.right() + self.spinner.width() + self.layout().spacing()
+        return max(160, min(maximum, max(220, natural)))
+
+
+class _Spinner(QWidget):
+    """跟随当前主题颜色旋转的轻量圆形指示器。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("busySpinner")
+        self.setFixedSize(20, 20)
+        self._angle = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(45)
+        self._timer.timeout.connect(self._advance)
+        self._timer.start()
+
+    def _advance(self) -> None:
+        self._angle = (self._angle - 18) % 360
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        circle = self.rect().adjusted(3, 3, -3, -3)
+        colors = current_colors()
+        track = QPen(QColor(colors["border"]), 2.5)
+        track.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(track)
+        painter.drawEllipse(circle)
+        arc = QPen(QColor(colors["accent"]), 2.5)
+        arc.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(arc)
+        painter.drawArc(circle, self._angle * 16, 105 * 16)
 
 
 class SystemNote(QLabel):
@@ -250,14 +300,25 @@ class ChatPanel(QWidget):
     search_requested = Signal()
     ask_requested = Signal()
     clear_requested = Signal()
+    stop_requested = Signal()
     evidence_activated = Signal(dict)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("chatPanel")
+        # ChatPanel 继承 QWidget，需要显式启用样式背景，主题中的外边框
+        # 才会像左侧 QFrame 面板一样稳定绘制。
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._rows: list[QWidget] = []
         self._sized_widgets: list[QWidget] = []
         self._busy_row: QWidget | None = None
+        self._stream_bubble: AssistantBubble | None = None
+        self._stream_label: QLabel | None = None
+        self._stream_parts: list[str] = []
+        self._stream_timer = QTimer(self)
+        self._stream_timer.setSingleShot(True)
+        self._stream_timer.setInterval(40)
+        self._stream_timer.timeout.connect(self._flush_stream)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -268,6 +329,7 @@ class ChatPanel(QWidget):
         badge = QLabel()
         badge.setObjectName("sectionIcon")
         badge.setPixmap(icon("chat", ACCENT, 15).pixmap(15, 15))
+        badge.setProperty("themeIcon", "chat")
         badge.setFixedSize(15, 15)
         header.addWidget(badge)
         title = QLabel("代码问答")
@@ -298,6 +360,13 @@ class ChatPanel(QWidget):
         self.scroll.setWidget(self.feed)
         root.addWidget(self.scroll, 1)
 
+        # 固定在消息区底部、输入框上方，不随消息滚动。
+        self.stop_button = QPushButton("停止回答")
+        self.stop_button.setObjectName("ghostButton")
+        self.stop_button.clicked.connect(self.stop_requested.emit)
+        self.stop_button.hide()
+        root.addWidget(self.stop_button)
+
         self.input = _QuestionInput()
         self.input.setObjectName("questionInput")
         self.input.setPlaceholderText("例如：这个项目的用户登录流程在哪里实现？")
@@ -306,7 +375,7 @@ class ChatPanel(QWidget):
         root.addWidget(self.input)
 
         actions = QHBoxLayout()
-        shortcut_hint = QLabel("Ctrl+Enter 直接提问")
+        shortcut_hint = QLabel("Enter 提问\nCtrl+Enter 换行")
         shortcut_hint.setObjectName("mutedLabel")
         actions.addWidget(shortcut_hint)
         actions.addStretch()
@@ -333,15 +402,95 @@ class ChatPanel(QWidget):
         """切换回答生成中的状态，避免重复提交。"""
         self.ask_button.setEnabled(not busy)
         self.search_button.setEnabled(not busy)
+        self.clear_button.setEnabled(not busy)
+        self.input.setReadOnly(busy)
         self.ask_button.setText(BUSY_BUTTON_TEXT if busy else ASK_BUTTON_TEXT)
         if busy:
             if self._busy_row is None:
-                self._busy_row = self._add_row(ProgressBubble(message or "正在生成回答…"), True)
+                self._busy_row = self._add_row(ProgressBubble(message or "正在生成回答…"), False)
         elif self._busy_row is not None:
             self._remove_row(self._busy_row)
             self._busy_row = None
 
+    def set_task_state(self, kind, state, busy):
+        conversational = busy and kind in {"answer", "search"}
+        if not conversational or not getattr(self, "_task_conversational", False):
+            self.set_busy(conversational, "正在检索代码…" if kind == "search" else "正在检索代码并生成回答…")
+        self._task_conversational = conversational
+        self.ask_button.setEnabled(not busy)
+        self.search_button.setEnabled(not busy)
+        self.clear_button.setEnabled(not busy)
+        self.input.setReadOnly(busy)
+        stopping = state in {"stopping", "exiting"}
+        self.stop_button.setVisible(conversational)
+        self.stop_button.setEnabled(conversational and not stopping)
+        self.stop_button.setText("正在停止…" if stopping else "停止检索" if kind == "search" else "停止回答")
+
     # ---------------------------------------------------------------- 消息流
+
+    def append_stream(self, text: str) -> None:
+        if not text:
+            return
+        if self._stream_bubble is None:
+            if self._busy_row is not None:
+                self._remove_row(self._busy_row)
+                self._busy_row = None
+            self._stream_bubble = AssistantBubble("")
+            self._stream_label = QLabel("正在生成回答…")
+            self._stream_label.setObjectName("mutedLabel")
+            self._stream_label.setWordWrap(True)
+            self._stream_bubble._layout.addWidget(self._stream_label)
+            self._add_row(self._stream_bubble, False)
+        self._stream_parts.append(text)
+        # 合并快速到达的片段，避免每个 token 都重新排版整个 Markdown。
+        if not self._stream_timer.isActive():
+            self._stream_timer.start()
+
+    def _flush_stream(self) -> None:
+        self._stream_timer.stop()
+        if self._stream_bubble is not None:
+            self._stream_bubble.body.set_markdown("".join(self._stream_parts))
+            self._scroll_to_bottom()
+
+    def finish_stream(self, text: str, level: str, reason: str, score: float) -> None:
+        self._stream_timer.stop()
+        if self._stream_bubble is None:
+            self.add_assistant(text, level, reason, score)
+        else:
+            self._stream_bubble.body.set_markdown(text)
+            self._stream_bubble.set_level(level, reason, score)
+            self._stream_label.hide()
+        self._reset_stream()
+        self._scroll_to_bottom()
+
+    def fail_stream(self, message: str) -> None:
+        self._flush_stream()
+        if self._stream_label is not None:
+            self._stream_label.setText(f"未保存 · {message}")
+            self._stream_label.setObjectName("chatSystemNoteError")
+            self._stream_label.style().unpolish(self._stream_label)
+            self._stream_label.style().polish(self._stream_label)
+        else:
+            self.add_note(f"问答失败，未保存：{message}", tone="error")
+        self._reset_stream()
+
+    def stop_stream(self) -> None:
+        """保留已显示片段，用普通提示色标记用户主动停止。"""
+        self._flush_stream()
+        if self._stream_label is not None:
+            self._stream_label.setText("已停止，未保存")
+            self._stream_label.setObjectName("chatSystemNote")
+            self._stream_label.style().unpolish(self._stream_label)
+            self._stream_label.style().polish(self._stream_label)
+        else:
+            self.add_note("已停止，未保存")
+        self._reset_stream()
+
+    def _reset_stream(self) -> None:
+        self._stream_timer.stop()
+        self._stream_bubble = None
+        self._stream_label = None
+        self._stream_parts = []
 
     def reset_hint(self, text: str) -> None:
         self._clear_feed()
@@ -392,6 +541,7 @@ class ChatPanel(QWidget):
         row.setObjectName("chatRow")
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
+        is_system_reply = isinstance(widget, (AssistantBubble, ProgressBubble))
         layout.setSpacing(0)
         if align_right is None:
             layout.addStretch(1)
@@ -401,11 +551,34 @@ class ChatPanel(QWidget):
             layout.addStretch(1)
             layout.addWidget(widget)
         else:
-            layout.addWidget(widget)
+            if is_system_reply:
+                reply_group = QWidget()
+                reply_group.setObjectName("systemReplyGroup")
+                reply_layout = QVBoxLayout(reply_group)
+                reply_layout.setContentsMargins(0, 0, 0, 0)
+                reply_layout.setSpacing(4)
+                reply_icon = QLabel()
+                reply_icon.setObjectName("systemReplyIcon")
+                reply_icon.setProperty("themeIcon", "robot")
+                reply_icon.setPixmap(icon("robot", ACCENT, 15).pixmap(15, 15))
+                reply_icon.setFixedSize(28, 28)
+                reply_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                reply_icon.setToolTip("系统回复")
+                reply_icon.setAccessibleName("系统回复")
+                icon_row = QHBoxLayout()
+                icon_row.setContentsMargins(0, 0, 0, 0)
+                icon_row.setSpacing(0)
+                icon_row.addSpacing(8)
+                icon_row.addWidget(reply_icon)
+                icon_row.addStretch()
+                reply_layout.addLayout(icon_row)
+                reply_layout.addWidget(widget)
+                layout.addWidget(reply_group)
+            else:
+                layout.addWidget(widget)
             layout.addStretch(1)
         self._rows.append(row)
-        if not isinstance(widget, SystemNote):
-            self._sized_widgets.append(widget)
+        self._sized_widgets.append(widget)
         self.feed_layout.insertWidget(self.feed_layout.count() - 1, row)
         self._apply_widths()
         self._scroll_to_bottom()
@@ -422,6 +595,7 @@ class ChatPanel(QWidget):
         self._scroll_to_bottom()
 
     def _clear_feed(self) -> None:
+        self._reset_stream()
         for row in self._rows:
             row.setParent(None)
             row.deleteLater()
@@ -433,9 +607,23 @@ class ChatPanel(QWidget):
         available = self.scroll.viewport().width()
         if available <= 0:
             return
-        limit = max(280, int(available * 0.82))
+        # 用户短消息按内容收缩，长消息最多占消息区的四分之三。
+        # 系统回答保持较宽展示，窗口缩放时两者都会重新排版。
+        user_limit = max(48, min(available, int(available * 0.75)))
+        assistant_width = max(80, min(available, int(available * 0.82)))
         for widget in self._sized_widgets:
-            widget.setMaximumWidth(limit)
+            if isinstance(widget, SystemNote):
+                note_width = max(120, min(available, int(available * 0.75)))
+                widget.setFixedWidth(note_width)
+            elif isinstance(widget, UserBubble):
+                widget.setFixedWidth(widget.preferred_width(user_limit))
+            elif isinstance(widget, AssistantBubble):
+                widget.setFixedWidth(assistant_width)
+            elif isinstance(widget, ProgressBubble):
+                progress_limit = max(160, min(available, int(available * 0.6)))
+                widget.setFixedWidth(widget.preferred_width(progress_limit))
+            else:
+                widget.setMaximumWidth(assistant_width)
 
     def _scroll_to_bottom(self) -> None:
         bar = self.scroll.verticalScrollBar()
