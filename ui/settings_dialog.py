@@ -40,6 +40,7 @@ class SecretEdit(QWidget):
 
     def __init__(self, value: str = "", parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("secretEdit")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
@@ -151,7 +152,6 @@ class SettingsDialog(QDialog):
 
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
-        self.status_label.hide()
         root.addWidget(self.status_label)
 
         note = QLabel("密钥只保存到本机配置，不写入项目代码，也不会出现在日志里。")
@@ -254,6 +254,7 @@ class SettingsDialog(QDialog):
 
     def _build_test_row(self, kind: str) -> QWidget:
         row = QWidget()
+        row.setObjectName("testRow")
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 4, 0, 0)
         layout.setSpacing(8)
@@ -264,7 +265,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(button)
         result = QLabel("")
         result.setWordWrap(True)
-        result.hide()
+        # 保持可见但内容为空：测试结果出现时行高不变，对话框不会整体位移。
         layout.addWidget(result, 1)
         setattr(self, f"{kind}_test_button", button)
         self._test_results[kind] = result
@@ -343,10 +344,10 @@ class SettingsDialog(QDialog):
     def _set_status(self, message: str, error: bool = True) -> None:
         self.status_label.setText(message)
         if not message:
-            self.status_label.hide()
             return
-        self.status_label.setStyleSheet(f"color: {'#B91C1C' if error else '#9A6400'};")
-        self.status_label.show()
+        self.status_label.setStyleSheet(
+            f"color: {'#B91C1C' if error else '#9A6400'}; background: transparent;"
+        )
 
     # ------------------------------------------------------------------ 动作
 
@@ -432,6 +433,5 @@ class SettingsDialog(QDialog):
             color = "#0F7B3F"
         else:
             color = "#B91C1C"
-        label.setStyleSheet(f"color: {color};")
+        label.setStyleSheet(f"color: {color}; background: transparent;")
         label.setText(message)
-        label.show()

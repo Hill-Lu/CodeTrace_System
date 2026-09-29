@@ -21,7 +21,13 @@ BORDER = "#E2E8F0"
 
 
 APP_STYLESHEET = """
-QMainWindow, QWidget { background: #EEF2F7; color: #1F2937; }
+/* 只给窗口本身刷画布底色。之前写成 "QMainWindow, QWidget" 会给每个控件都刷一遍，
+   导致白色卡片里的容器控件和标签被涂成灰色，设置页「测试连接」那一行就是典型症状。 */
+QMainWindow { background: #EEF2F7; }
+QWidget { color: #1F2937; }
+QLabel { background: transparent; }
+/* 白色卡片内部的容器控件保持透明，避免出现灰色横条。 */
+#testRow, #testRow QLabel, #astPanel, #secretEdit { background: transparent; }
 QToolTip { background: #16233D; color: #FFFFFF; border: none; border-radius: 6px; padding: 5px 8px; }
 
 /* ---------- 菜单与状态栏 ---------- */
