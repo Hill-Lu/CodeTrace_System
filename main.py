@@ -353,6 +353,7 @@ class CodeLensWindow(QMainWindow):
         self.chunk_table.itemSelectionChanged.connect(self.on_chunk_selected)
 
         ast_panel = QWidget()
+        ast_panel.setObjectName("astPanel")
         ast_panel.setMinimumHeight(0)
         ast_layout = QVBoxLayout(ast_panel)
         ast_layout.setContentsMargins(0, 4, 0, 0)
@@ -591,7 +592,8 @@ class CodeLensWindow(QMainWindow):
         busy = task is not None
         self.status_dot.setText("● 运行中" if busy else "● 就绪")
         self.status_dot.setStyleSheet(
-            f"color: {'#2563EB' if busy else '#94A3B8'}; font-weight: {'600' if busy else '400'};"
+            f"color: {'#2563EB' if busy else '#94A3B8'};"
+            f"background: transparent; font-weight: {'600' if busy else '400'};"
         )
 
     def show_failed_files_for_current(self) -> None:
