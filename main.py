@@ -31,6 +31,8 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QHeaderView,
+    QSizePolicy,
+    QSplitterHandle,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -152,10 +154,122 @@ class CodeEditor(QPlainTextEdit):
             block_number += 1
 
 
+class CascadeSplitterHandle(QSplitterHandle):
+    """只负责把拖动坐标交给级联分配器，实际尺寸在松开鼠标后应用。"""
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if event.button() == Qt.MouseButton.LeftButton:
+            splitter = self.splitter()
+            if hasattr(splitter, "begin_cascade_drag"):
+                splitter.begin_cascade_drag(splitter.indexOf(self))
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        splitter = self.splitter()
+        if hasattr(splitter, "preview_cascade_drag") and event.buttons() & Qt.MouseButton.LeftButton:
+            position = self.mapTo(splitter, event.position().toPoint()).x()
+            splitter.preview_cascade_drag(position)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if event.button() == Qt.MouseButton.LeftButton:
+            splitter = self.splitter()
+            if hasattr(splitter, "finish_cascade_drag"):
+                position = self.mapTo(splitter, event.position().toPoint()).x()
+                splitter.finish_cascade_drag(position)
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+
+class CascadeSplitter(QSplitter):
+    """支持代码区到达最小宽度后继续级联压缩另一侧的水平分隔器。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        # 拖动时实时调整三栏内容，级联算法负责控制尺寸边界。
+        self.setOpaqueResize(True)
+        self._drag_index = 0
+        self._drag_start_x = 0
+        self._drag_start_sizes: list[int] = []
+        self._drag_sizes: list[int] = []
+        self.controller = None
+
+    def createHandle(self) -> QSplitterHandle:  # noqa: N802 - Qt API name
+        return CascadeSplitterHandle(self.orientation(), self)
+
+    def begin_cascade_drag(self, index: int) -> None:
+        self._drag_index = index
+        self._drag_start_x = self.handle(index).pos().x()
+        self._drag_start_sizes = list(self.sizes())
+        self._drag_sizes = list(self._drag_start_sizes)
+
+    def preview_cascade_drag(self, position: int) -> None:
+        if not self._drag_start_sizes:
+            return
+        self._drag_sizes = self._sizes_for_drag(position - self._drag_start_x)
+        # 实时应用尺寸，让代码区、目录区和问答区跟随鼠标同步重排。
+        self.setSizes(self._drag_sizes)
+
+    def finish_cascade_drag(self, position: int) -> None:
+        if not self._drag_start_sizes:
+            return
+        self._drag_sizes = self._sizes_for_drag(position - self._drag_start_x)
+        owner = self.controller
+        if owner is not None and hasattr(owner, "apply_cascade_sizes"):
+            owner.apply_cascade_sizes(self._drag_sizes)
+        self._drag_start_sizes = []
+
+    def _sizes_for_drag(self, delta: int) -> list[int]:
+        """按拖动方向先压缩代码区，再级联压缩另一侧。"""
+        sizes = list(self._drag_start_sizes)
+        if len(sizes) != 3:
+            return sizes
+        minimums = self.controller.panel_minimum_widths() if self.controller else [0, 0, 0]
+        left, code, right = sizes
+        left_min, code_min, right_min = minimums
+        if self._drag_index == 2:
+            if delta < 0:  # 右侧边界向左：先压缩代码区，再压缩目录区
+                amount = -delta
+                code_used = min(amount, max(0, code - code_min))
+                code -= code_used
+                amount -= code_used
+                left_used = min(amount, max(0, left - left_min))
+                left -= left_used
+                right = sum(sizes) - left - code
+                if amount > left_used:
+                    left = 0
+                    right = sum(sizes) - code
+            else:  # 向右只压缩问答区，保持问答区最小宽度
+                right = max(right_min, right - delta)
+                code = sum(sizes) - left - right
+        elif self._drag_index == 1:
+            if delta > 0:  # 左侧边界向右：先压缩代码区，再压缩问答区
+                amount = delta
+                code_used = min(amount, max(0, code - code_min))
+                code -= code_used
+                amount -= code_used
+                right_used = min(amount, max(0, right - right_min))
+                right -= right_used
+                left = sum(sizes) - code - right
+                if amount > right_used:
+                    right = 0
+                    left = sum(sizes) - code
+            else:  # 向左只压缩目录区，保持目录区最小宽度
+                left = max(left_min, left + delta)
+                code = sum(sizes) - left - right
+        return [max(0, int(left)), max(0, int(code)), max(0, int(right))]
+
+
 
 class CodeLensWindow(QMainWindow):
     # 首次打开时三个工作区的默认宽度：项目区、代码区、问答区。
     DEFAULT_PANEL_SIZES = (290, 720, 450)
+    MIN_WINDOW_WIDTH = 1280
 
     def __init__(self) -> None:
         super().__init__()
@@ -181,12 +295,15 @@ class CodeLensWindow(QMainWindow):
         self._active_task: str | None = None
         self.setWindowTitle("基于 AST 分块的多语言代码语义检索与可追溯问答系统")
         self.resize(1440, 900)
-        self.setMinimumSize(1080, 680)
+        # 三栏最小宽度之和需要一个足够的窗口宽度，避免启动时被迫隐藏侧栏。
+        self.setMinimumSize(self.MIN_WINDOW_WIDTH, 680)
         self._task_actions = []
         self._build_menu()
         self._build_ui()
         self._apply_style()
         self._restore_layout()
+        # 窗口完成首轮布局后再校正一次，避免旧的零宽度状态覆盖默认三栏。
+        QTimer.singleShot(0, self._normalize_main_splitter_sizes)
         self.tasks.state_changed.connect(self._task_state_changed)
         self.tasks.event.connect(self._task_event)
         self.tasks.result.connect(self._task_result)
@@ -264,7 +381,10 @@ class CodeLensWindow(QMainWindow):
         self.status_dot.setObjectName("statusDot")
         self.statusBar().addPermanentWidget(self.status_dot)
 
-        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_splitter = CascadeSplitter(self)
+        self.main_splitter.controller = self
+        # 主分隔条采用实时重排，拖动时三个区域同步更新。
+        self.main_splitter.setOpaqueResize(True)
         self.main_splitter.setObjectName("mainSplitter")
         self.panel_widgets = [
             self._build_project_panel(),
@@ -282,6 +402,10 @@ class CodeLensWindow(QMainWindow):
         self.main_splitter.setSizes(list(self.DEFAULT_PANEL_SIZES))
         self.main_splitter.splitterMoved.connect(self._on_splitter_moved)
         root.addWidget(self.main_splitter, 1)
+
+        # 代码区的最小宽度以当前真实布局为准，左右面板继续使用各自的自然最小尺寸。
+        self._code_panel_min_width = max(480, self.panel_widgets[1].minimumSizeHint().width())
+        self.panel_widgets[1].setMinimumWidth(self._code_panel_min_width)
 
         # 任务进度面板横跨三栏下方，导入和向量化共用同一个面板。
         self.progress_panel = ProgressPanel()
@@ -388,7 +512,9 @@ class CodeLensWindow(QMainWindow):
         self.chunk_filter = QLineEdit()
         self.chunk_filter.setPlaceholderText("过滤：路径 / 语言 / 节点 / 符号")
         self.chunk_filter.setClearButtonEnabled(True)
-        self.chunk_filter.setFixedWidth(230)
+        self.chunk_filter.setMinimumWidth(120)
+        self.chunk_filter.setMaximumWidth(230)
+        self.chunk_filter.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.chunk_filter.textChanged.connect(self._apply_chunk_filter)
         ast_bar.addWidget(self.chunk_filter)
         ast_layout.addLayout(ast_bar)
@@ -447,6 +573,77 @@ class CodeLensWindow(QMainWindow):
         if visible:
             self._restore_panel_width(index)
 
+    def panel_minimum_widths(self) -> list[int]:
+        """返回当前三栏的有效最小宽度，代码区始终保留可用宽度。"""
+        minimums = []
+        for index, widget in enumerate(self.panel_widgets):
+            if index == 1:
+                minimums.append(self._code_panel_min_width)
+            else:
+                minimums.append(max(widget.minimumWidth(), widget.minimumSizeHint().width()))
+        return minimums
+
+    def apply_cascade_sizes(self, sizes: list[int]) -> None:
+        """在分隔条松开后应用级联结果，并在必要时隐藏侧栏。"""
+        if len(sizes) != 3:
+            return
+        final_sizes = [max(0, int(size)) for size in sizes]
+        # 侧栏达到零宽度后才隐藏，避免拖动过程中控件突然消失。
+        for index in (0, 2):
+            if final_sizes[index] <= 0:
+                self._remember_panel_width(index)
+                self.panel_widgets[index].setVisible(False)
+                self.panel_buttons[index].setChecked(False)
+                final_sizes[index] = 0
+        self.panel_widgets[1].setVisible(True)
+        self.panel_buttons[1].setChecked(True)
+        self.main_splitter.setSizes(final_sizes)
+        self._normalize_main_splitter_sizes()
+        self._on_splitter_moved(0, 0)
+        self._save_layout()
+
+    def _normalize_main_splitter_sizes(self) -> None:
+        """按当前可见面板和最小宽度修正旧状态或窗口缩放造成的非法尺寸。"""
+        sizes = list(self.main_splitter.sizes())
+        if len(sizes) != 3:
+            return
+        visible = [widget.isVisible() for widget in self.panel_widgets]
+        minimums = self.panel_minimum_widths()
+        total = sum(sizes)
+        if total <= 0:
+            return
+        for index in (0, 2):
+            if not visible[index]:
+                sizes[index] = 0
+        # 旧状态可能把侧栏保存成 0，但当前启动要求三栏可见。
+        # 先从代码区让出侧栏缺少的最小宽度，再处理代码区自身的最小宽度。
+        for index in (0, 2):
+            if visible[index] and sizes[index] < minimums[index]:
+                deficit = minimums[index] - sizes[index]
+                sizes[index] = minimums[index]
+                sizes[1] -= deficit
+        if visible[1] and sizes[1] < minimums[1]:
+            deficit = minimums[1] - sizes[1]
+            for index in (0, 2):
+                surplus = max(0, sizes[index] - (minimums[index] if visible[index] else 0))
+                used = min(deficit, surplus)
+                sizes[index] -= used
+                deficit -= used
+            sizes[1] = minimums[1] if deficit == 0 else max(0, sizes[1] + (minimums[1] - sizes[1] - deficit))
+        current = sum(sizes)
+        if current < total:
+            sizes[1] += total - current
+        elif current > total:
+            # 空间确实不足时优先隐藏右侧栏，保留目录区和代码区的最小宽度。
+            if visible[2] and sum(minimums) > total:
+                self.panel_widgets[2].setVisible(False)
+                self.panel_buttons[2].setChecked(False)
+                sizes[2] = 0
+                current = sum(sizes)
+            if current > total:
+                sizes[1] = max(0, sizes[1] - (current - total))
+        self.main_splitter.setSizes(sizes)
+
     def _remember_panel_width(self, index: int) -> None:
         sizes = self.main_splitter.sizes()
         if 0 <= index < len(sizes) and sizes[index] > 0:
@@ -476,6 +673,7 @@ class CodeLensWindow(QMainWindow):
             new_sizes[i] = int(round(remaining * sizes[i] / other_total))
         new_sizes[index] = target
         self.main_splitter.setSizes(new_sizes)
+        self._normalize_main_splitter_sizes()
         self._on_splitter_moved(0, 0)
 
     def _save_layout(self) -> None:
@@ -493,21 +691,27 @@ class CodeLensWindow(QMainWindow):
         geometry = self.settings.value("layout/geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
-        panels = str(self.settings.value("layout/panels", "111") or "111")
-        if len(panels) == len(self.panel_widgets):
-            for index, flag in enumerate(panels):
-                visible = flag == "1" or index == 1
-                button = self.panel_buttons[index]
-                button.blockSignals(True)
-                button.setChecked(visible)
-                button.blockSignals(False)
-                self.panel_widgets[index].setVisible(visible)
+        if self.width() < self.MIN_WINDOW_WIDTH:
+            self.resize(self.MIN_WINDOW_WIDTH, max(self.height(), 680))
+        # 每次启动先展示完整三栏。用户可以在当前会话中隐藏侧栏，
+        # 但旧版本保存的隐藏状态不能导致下次启动只剩代码区。
+        for index, widget in enumerate(self.panel_widgets):
+            button = self.panel_buttons[index]
+            button.blockSignals(True)
+            button.setChecked(True)
+            button.blockSignals(False)
+            widget.setVisible(True)
         state = self.settings.value("layout/main_splitter")
         if state is not None:
             self.main_splitter.restoreState(state)
+        self.main_splitter.setOpaqueResize(True)
+        restored_sizes = self.main_splitter.sizes()
+        if len(restored_sizes) == 3 and restored_sizes[0] <= 0 and restored_sizes[2] <= 0:
+            self.main_splitter.setSizes(list(self.DEFAULT_PANEL_SIZES))
         code_state = self.settings.value("layout/code_splitter")
         if code_state is not None:
             self.code_splitter.restoreState(code_state)
+        self._normalize_main_splitter_sizes()
         self._on_splitter_moved(0, 0)
 
     def closeEvent(self, event) -> None:

@@ -116,7 +116,6 @@ class UserBubble(QFrame):
         self.label.setWordWrap(True)
         self.label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.label)
-
     def preferred_width(self, maximum: int) -> int:
         """短消息贴合文字，长消息达到上限后换行。"""
         metrics = self.label.fontMetrics()
@@ -612,16 +611,21 @@ class ChatPanel(QWidget):
         user_limit = max(48, min(available, int(available * 0.75)))
         assistant_width = max(80, min(available, int(available * 0.82)))
         for widget in self._sized_widgets:
+            # 使用最大宽度而不是固定宽度，避免一条历史消息把整个 Chat 面板的
+            # minimumSizeHint 永久撑大，导致主分隔条无法继续级联拖动。
+            widget.setMinimumWidth(0)
             if isinstance(widget, SystemNote):
                 note_width = max(120, min(available, int(available * 0.75)))
-                widget.setFixedWidth(note_width)
+                widget.setMaximumWidth(note_width)
             elif isinstance(widget, UserBubble):
+                # 保持用户气泡的内容宽度契约。
                 widget.setFixedWidth(widget.preferred_width(user_limit))
             elif isinstance(widget, AssistantBubble):
+                # 回答气泡保持宽展示，避免 Markdown 内容被压成窄列。
                 widget.setFixedWidth(assistant_width)
             elif isinstance(widget, ProgressBubble):
                 progress_limit = max(160, min(available, int(available * 0.6)))
-                widget.setFixedWidth(widget.preferred_width(progress_limit))
+                widget.setMaximumWidth(widget.preferred_width(progress_limit))
             else:
                 widget.setMaximumWidth(assistant_width)
 
