@@ -52,8 +52,15 @@ CREATE TABLE IF NOT EXISTS embeddings (
  FOREIGN KEY(index_id) REFERENCES vector_indexes(index_id) ON DELETE CASCADE,
  FOREIGN KEY(chunk_id) REFERENCES code_chunks(chunk_id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS embedding_cache (
+ cache_key TEXT PRIMARY KEY, embedding_input_hash TEXT NOT NULL, model TEXT NOT NULL,
+ dimensions INTEGER NOT NULL, text_version INTEGER NOT NULL, vector_data BLOB NOT NULL,
+ vector_length INTEGER NOT NULL, created_at TEXT NOT NULL,
+ UNIQUE(embedding_input_hash, model, dimensions, text_version)
+);
 CREATE INDEX IF NOT EXISTS idx_files_version ON files(version_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_file ON code_chunks(file_id);
+CREATE INDEX IF NOT EXISTS idx_embedding_cache_lookup ON embedding_cache(embedding_input_hash, model, dimensions, text_version);
 """
 
 class Repository:
@@ -119,6 +126,66 @@ class Repository:
         with self.connection() as conn:
             return conn.execute("SELECT c.*, f.relative_path, f.absolute_path, f.language FROM code_chunks c JOIN files f ON f.file_id=c.file_id WHERE f.version_id=? ORDER BY f.relative_path, c.start_line", (version_id,)).fetchall()
 
+    @staticmethod
+    def _chunk_filter_sql(version_id: str, keyword: str = "") -> tuple[str, list[str]]:
+        where = "f.version_id=?"
+        params: list[str] = [version_id]
+        value = keyword.strip()
+        if value:
+            like = f"%{value}%"
+            where += " AND (f.relative_path LIKE ? OR f.language LIKE ? OR c.node_type LIKE ? OR COALESCE(c.symbol_name,'') LIKE ? OR c.parse_mode LIKE ?)"
+            params.extend([like] * 5)
+        return where, params
+
+    def count_chunks(self, version_id: str, keyword: str = "") -> int:
+        where, params = self._chunk_filter_sql(version_id, keyword)
+        with self.connection() as conn:
+            return int(conn.execute(f"SELECT COUNT(*) FROM code_chunks c JOIN files f ON f.file_id=c.file_id WHERE {where}", params).fetchone()[0])
+
+    def list_chunks_page(self, version_id: str, offset: int, limit: int,
+                         keyword: str = "", sort_key: str = "relative_path",
+                         descending: bool = False):
+        sort_columns = {
+            "relative_path": "f.relative_path", "language": "f.language",
+            "node_type": "c.node_type", "symbol_name": "c.symbol_name",
+            "start_line": "c.start_line", "end_line": "c.end_line",
+            "parse_mode": "c.parse_mode",
+        }
+        order = sort_columns.get(sort_key, sort_columns["relative_path"])
+        direction = "DESC" if descending else "ASC"
+        where, params = self._chunk_filter_sql(version_id, keyword)
+        params.extend([max(0, int(limit)), max(0, int(offset))])
+        with self.connection() as conn:
+            return conn.execute(
+                f"SELECT c.*, f.relative_path, f.absolute_path, f.language "
+                f"FROM code_chunks c JOIN files f ON f.file_id=c.file_id WHERE {where} "
+                f"ORDER BY {order} {direction}, c.chunk_id ASC LIMIT ? OFFSET ?", params
+            ).fetchall()
+
+    def find_cached_embeddings(self, cache_keys: list[str], batch_size: int = 400) -> dict[str, sqlite3.Row]:
+        if not cache_keys:
+            return {}
+        found: dict[str, sqlite3.Row] = {}
+        with self.connection() as conn:
+            for start in range(0, len(cache_keys), batch_size):
+                keys = cache_keys[start:start + batch_size]
+                placeholders = ",".join("?" for _ in keys)
+                rows = conn.execute(f"SELECT * FROM embedding_cache WHERE cache_key IN ({placeholders})", keys).fetchall()
+                found.update({row["cache_key"]: row for row in rows})
+        return found
+
+    def save_embedding_cache_batch(self, records: Iterable[tuple[str, str, str, int, int, bytes, int]]) -> None:
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connection() as conn:
+            conn.executemany(
+                "INSERT INTO embedding_cache (cache_key, embedding_input_hash, model, dimensions, text_version, vector_data, vector_length, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(embedding_input_hash, model, dimensions, text_version) DO UPDATE SET "
+                "cache_key=excluded.cache_key, vector_data=excluded.vector_data, vector_length=excluded.vector_length, created_at=excluded.created_at",
+                [(key, input_hash, model, dimensions, text_version, data, length, now)
+                 for key, input_hash, model, dimensions, text_version, data, length in records],
+            )
+
 
 
     def create_vector_index(self, index_id: str, version_id: str, model: str, dimensions: int, index_path: str, chunk_count: int, status: str) -> None:
@@ -154,6 +221,23 @@ class Repository:
             conn.executemany("INSERT INTO embeddings VALUES (?, ?, ?, ?, ?, ?, ?)", [
                 (str(uuid4()), index_id, item.chunk_id, item.chunk_hash, row, dimensions, now)
                 for row, item in enumerate(embeddings)
+            ])
+
+    def publish_vector_index_rows(self, index_id, version_id, model, dimensions,
+                                  index_path, chunk_count, rows):
+        from datetime import datetime, timezone
+        from uuid import uuid4
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connection() as conn:
+            conn.execute("DELETE FROM vector_indexes WHERE version_id=? AND model=? AND dimensions=?", (version_id, model, dimensions))
+            conn.execute(
+                "INSERT INTO vector_indexes (index_id, version_id, model, dimensions, index_path, chunk_count, status, created_at, text_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'ready', ?, ?)",
+                (index_id, version_id, model, dimensions, index_path, chunk_count, now, EMBEDDING_TEXT_VERSION),
+            )
+            conn.executemany("INSERT INTO embeddings VALUES (?, ?, ?, ?, ?, ?, ?)", [
+                (str(uuid4()), index_id, chunk_id, chunk_hash, vector_row, dimensions, now)
+                for vector_row, (chunk_id, chunk_hash) in enumerate(rows)
             ])
 
     def mark_vector_index(self, index_id: str, status: str, error_message: str | None) -> None:

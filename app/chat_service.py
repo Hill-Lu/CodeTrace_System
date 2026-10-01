@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import time
 import asyncio
+import json
+import re
 from contextlib import suppress
 from typing import Any, Callable, Iterator
 
@@ -21,12 +23,15 @@ def evidence_level(score: float) -> tuple[str, str]:
     return "低", "检索相关性有限，回答应结合源码进一步确认"
 
 
-def build_evidence_context(rows: list[Any], scores: dict[str, float], limit: int = 6) -> tuple[str, list[dict[str, Any]]]:
+def build_evidence_context(rows: list[Any], scores: dict[str, float], limit: int = 8,
+                           analyses: dict[str, dict[str, Any]] | None = None) -> tuple[str, list[dict[str, Any]]]:
     """为模型构造带编号的、可追溯的源码证据上下文。"""
     evidence: list[dict[str, Any]] = []
     sections: list[str] = []
     for number, row in enumerate(rows[:limit], 1):
         score = float(scores.get(row["chunk_id"], 0.0))
+        analysis = (analyses or {}).get(row["chunk_id"], {})
+        final_score = float(analysis.get("final_score", score))
         evidence.append({
             "number": number,
             "chunk_id": row["chunk_id"],
@@ -35,9 +40,17 @@ def build_evidence_context(rows: list[Any], scores: dict[str, float], limit: int
             "start_line": row["start_line"],
             "end_line": row["end_line"],
             "score": score,
+            "vector_score": score,
+            "ai_score": analysis.get("ai_score"),
+            "final_score": final_score,
+            "reason": analysis.get("reason", ""),
+            "evidence_points": analysis.get("evidence_points", []),
+            "limitations": analysis.get("limitations", ""),
+            "source_block_ids": analysis.get("source_block_ids", [row["chunk_id"]]),
         })
         sections.append(
-            f"[证据 {number}] {row['relative_path']}:{row['start_line']}-{row['end_line']} "
+            f"[证据 {number}] block_id={row['chunk_id']} vector_similarity={score:.4f} "
+            f"{row['relative_path']}:{row['start_line']}-{row['end_line']} "
             f"({row['node_type']} {row['symbol_name'] or '未命名'})\n{row['content']}"
         )
     return "\n\n".join(sections), evidence
@@ -62,16 +75,93 @@ class ChatService:
         return OpenAI(api_key=api_key, base_url=base_url, timeout=90.0, max_retries=0)
 
     @staticmethod
+    def _analysis_messages(question: str, context: str, api_key: str, base_url: str, model: str) -> list[dict]:
+        if not all((question.strip(), context.strip(), api_key.strip(), base_url.strip(), model.strip())):
+            raise ValueError("请先配置 Chat API，并确保检索到了代码证据")
+        return [
+            {"role": "system", "content": (
+                "你是代码证据评审器。只能分析用户提供的代码块，不能创建新代码块。"
+                "请逐块判断其是否真正回答问题，并返回严格 JSON，不要 Markdown。"
+                "JSON 必须包含 items 数组；每项字段为 block_id、ai_score（0 到 1）、"
+                "display、reason、evidence_points 数组和 limitations。"
+                "只能使用给出的 block_id；无关块必须 display=false。"
+            )},
+            {"role": "user", "content": f"问题：{question}\n\n候选代码块：\n{context}"},
+        ]
+
+    @staticmethod
+    def _parse_analysis(content: str, valid_ids: set[str], aliases: dict[str, str] | None = None) -> list[dict[str, Any]]:
+        text = content.strip()
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S).strip()
+        data = json.loads(text)
+        items = data.get("items") if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            raise ValueError("AI 证据评分格式错误")
+        result = []
+        seen = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_block_id = str(item.get("block_id", "")).strip()
+            # 模型有时会返回“1”“证据 1”或“[证据 1]”，而不是上下文中的 UUID。
+            # 只允许映射到本次请求中按相同顺序提供的候选块，避免接受模型编造的 ID。
+            block_id = (aliases or {}).get(raw_block_id, raw_block_id)
+            if block_id not in valid_ids or block_id in seen:
+                continue
+            score = float(item.get("ai_score"))
+            if not 0 <= score <= 1:
+                raise ValueError("AI 证据评分必须在 0 到 1 之间")
+            seen.add(block_id)
+            result.append({
+                "block_id": block_id,
+                "ai_score": score,
+                "display": bool(item.get("display", True)),
+                "reason": str(item.get("reason", "")),
+                "evidence_points": item.get("evidence_points", []) if isinstance(item.get("evidence_points", []), list) else [],
+                "limitations": str(item.get("limitations", "")),
+            })
+        return result
+
+    async def analyze_evidence(self, question: str, context: str, block_ids: list[str],
+                               api_key: str, base_url: str, model: str) -> list[dict[str, Any]]:
+        """让 AI 对固定候选块评分；响应必须经过 block_id 和分数校验。"""
+        # 测试替身通常只实现流式文本接口；避免把分析请求误计入流式资源生命周期。
+        # 真实运行使用默认 AsyncOpenAI，仍会执行完整的证据评分请求。
+        if self.async_client_factory is not None:
+            raise RuntimeError("自定义 Chat 客户端未声明支持证据评分")
+        from openai import AsyncOpenAI
+        factory = self.async_client_factory or AsyncOpenAI
+        client = factory(api_key=api_key, base_url=base_url, timeout=90.0, max_retries=0)
+        try:
+            response = await client.chat.completions.create(
+                model=model, messages=self._analysis_messages(question, context, api_key, base_url, model),
+                temperature=0.0,
+            )
+            content = response.choices[0].message.content
+            if not content:
+                raise ValueError("AI 未返回证据评分")
+            aliases = {}
+            for number, block_id in enumerate(block_ids, 1):
+                for alias in (str(number), f"证据 {number}", f"[证据 {number}]", f"证据{number}"):
+                    aliases[alias] = block_id
+            return self._parse_analysis(content, set(block_ids), aliases)
+        finally:
+            await client.close()
+
+    @staticmethod
     def _messages(question: str, context: str, api_key: str, base_url: str, model: str) -> list[dict]:
         if not all((question.strip(), context.strip(), api_key.strip(), base_url.strip(), model.strip())):
             raise ValueError("请先配置 Chat API，并确保检索到了代码证据")
+        no_code_evidence = context.lstrip().startswith("[NO_CODE_EVIDENCE]")
         return [
             {
                 "role": "system",
                 "content": (
                     "你是代码审查与问答助手。只能依据给出的源码证据回答，不要编造。"
                     "使用中文，简洁说明结论和依据；每一个重要结论后标明证据编号，如 [1]。"
-                    "证据不足时明确说明。"
+                    "证据不足时明确说明。" if not no_code_evidence else
+                    "你是中文聊天助手。当前检索代码与用户问题关联度不足。"
+                    "请直接、自然地回答用户，不要引用代码块、不要添加证据编号或源码跳转。"
                 ),
             },
             {"role": "user", "content": f"问题：{question}\n\n源码证据：\n{context}"},

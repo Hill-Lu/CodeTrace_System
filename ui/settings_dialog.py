@@ -169,8 +169,8 @@ class SettingsDialog(QDialog):
                         "text-embedding-v4 支持 64 到 2048")
         self._add_field(form, "embedding/batch_size", "批大小",
                         self.settings.value("embedding/batch_size", "10"), "接口单批最多 10 个文本")
-        self._add_field(form, "embedding/top_k", "检索返回数",
-                        self.settings.value("embedding/top_k", "8"), "建议 5 到 10")
+        top_k = self._add_field(form, "embedding/top_k", "AST 候选数（固定）", "8", "每次固定发送 8 个候选给 AI")
+        top_k.setReadOnly(True)
         form.addRow(self._build_test_row("embedding"))
         return group
 
@@ -240,7 +240,7 @@ class SettingsDialog(QDialog):
             "embedding/key": self._secrets["embedding/key"].text(),
             "embedding/dimensions": self._fields["embedding/dimensions"].text().strip() or "1024",
             "embedding/batch_size": self._fields["embedding/batch_size"].text().strip() or "10",
-            "embedding/top_k": self._fields["embedding/top_k"].text().strip() or "8",
+            "embedding/top_k": "8",
             "embedding/wizard_seen": "true",
         }
 
@@ -263,10 +263,6 @@ class SettingsDialog(QDialog):
         batch_size = values["embedding/batch_size"]
         if not batch_size.isdigit() or not 1 <= int(batch_size) <= 10:
             problems["embedding/batch_size"] = "批大小必须是 1 到 10 之间的整数"
-
-        top_k = values["embedding/top_k"]
-        if not top_k.isdigit() or not 1 <= int(top_k) <= 50:
-            problems["embedding/top_k"] = "检索返回数必须是 1 到 50 之间的整数"
 
         for key, message in problems.items():
             self._errors[key].setText(message)

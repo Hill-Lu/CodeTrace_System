@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, QSettings, QRect, QSize, QTimer
+from PySide6.QtCore import Qt, QSettings, QRect, QSize, QTimer, QEvent
 from PySide6.QtGui import QAction, QColor, QFont, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -50,7 +50,7 @@ from ui.failed_files_dialog import FailedFilesDialog
 from ui.app_header import AppHeader
 from ui.icons import icon
 from ui.settings_dialog import SettingsDialog
-from ui.task_progress import ProgressPanel
+from ui.task_progress import ProgressPanel, ProgressPeek
 from ui.theme import ACCENT, apply_application_theme, current_colors, load_theme, SYNTAX_LABELS
 from ui.appearance_dialog import AppearanceDialog
 from ui.quick_start import QuickStartDialog, should_show_guide
@@ -285,6 +285,7 @@ class CodeLensWindow(QMainWindow):
         self.current_project_id: str | None = None
         self.current_conversation_id: str | None = None
         self._answer_busy = False
+        self._embedding_progress_state = {"total": 0, "reused": 0, "generated": 0, "remaining": 0}
         self.tasks = TaskController(self)
         self._closing = False
         self._guide_dialog: QuickStartDialog | None = None
@@ -381,7 +382,13 @@ class CodeLensWindow(QMainWindow):
         self.status_dot.setObjectName("statusDot")
         self.statusBar().addPermanentWidget(self.status_dot)
 
-        self.main_splitter = CascadeSplitter(self)
+        self.content_host = QWidget()
+        self.content_host.setObjectName("contentHost")
+        content_layout = QVBoxLayout(self.content_host)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+
+        self.main_splitter = CascadeSplitter(self.content_host)
         self.main_splitter.controller = self
         # 主分隔条采用实时重排，拖动时三个区域同步更新。
         self.main_splitter.setOpaqueResize(True)
@@ -401,18 +408,78 @@ class CodeLensWindow(QMainWindow):
         self.main_splitter.setCollapsible(2, True)
         self.main_splitter.setSizes(list(self.DEFAULT_PANEL_SIZES))
         self.main_splitter.splitterMoved.connect(self._on_splitter_moved)
-        root.addWidget(self.main_splitter, 1)
+        content_layout.addWidget(self.main_splitter)
+        root.addWidget(self.content_host, 1)
 
         # 代码区的最小宽度以当前真实布局为准，左右面板继续使用各自的自然最小尺寸。
         self._code_panel_min_width = max(480, self.panel_widgets[1].minimumSizeHint().width())
         self.panel_widgets[1].setMinimumWidth(self._code_panel_min_width)
+        # Keep enough horizontal room for the answer text and evidence
+        # explanations; the splitter can still be dragged wider or hidden.
 
-        # 任务进度面板横跨三栏下方，导入和向量化共用同一个面板。
-        self.progress_panel = ProgressPanel()
+        # 进度面板覆盖在三栏内容上方，不参与主布局高度计算。
+        self.progress_panel = ProgressPanel(self.content_host)
+        self.progress_peek = ProgressPeek(self.content_host)
         self.progress_panel.cancel_requested.connect(self.cancel_current_task)
         self.progress_panel.details_requested.connect(self.show_failed_files_for_current)
-        root.addWidget(self.progress_panel)
+        self.progress_panel.collapse_requested.connect(self._on_progress_collapsed)
+        self.progress_panel.expand_requested.connect(self._on_progress_expanded)
+        self.progress_panel.resized.connect(self._set_progress_height)
+        self.progress_peek.clicked_to_expand.connect(self._expand_progress_panel)
+        self.content_host.installEventFilter(self)
+        self._progress_height = 112
+        self._position_progress_overlay()
         self.setCentralWidget(central)
+
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "content_host", None) and event.type() == QEvent.Type.Resize:
+            self._position_progress_overlay()
+        return super().eventFilter(watched, event)
+
+    def _position_progress_overlay(self) -> None:
+        if not hasattr(self, "content_host"):
+            return
+        # Keep the overlay inside the content host while allowing it to be
+        # pulled almost over the entire three-column workspace.  It must not
+        # be limited to the old 45% cap: users may need a full-height view of
+        # long progress/error details without changing the splitter layout.
+        margin = 8
+        host = self.content_host
+        max_height = max(64, host.height() - margin * 2)
+        height = max(64, min(self._progress_height, max_height))
+        width = max(240, host.width() - margin * 2)
+        if self.progress_panel.isVisible():
+            self.progress_panel.setGeometry(margin, max(0, host.height() - height - margin), width, height)
+            self.progress_panel.raise_()
+        peek_width = min(430, max(220, host.width() // 3))
+        peek_height = 32
+        self.progress_peek.setGeometry(margin, max(0, host.height() - peek_height - margin), peek_width, peek_height)
+        self.progress_peek.raise_()
+
+    def _set_progress_height(self, height: int) -> None:
+        max_height = max(64, self.content_host.height() - 16)
+        self._progress_height = max(64, min(int(height), max_height))
+        self._position_progress_overlay()
+
+    def _on_progress_collapsed(self) -> None:
+        self._position_progress_overlay()
+        if self.tasks.busy:
+            self.progress_peek.show()
+            self.progress_peek.raise_()
+
+    def _on_progress_expanded(self) -> None:
+        self.progress_peek.hide()
+        self._position_progress_overlay()
+
+    def _expand_progress_panel(self) -> None:
+        self.progress_panel.expand()
+
+    def _update_progress_peek(self, text: str) -> None:
+        self.progress_peek.update_progress(text)
+        if self.progress_panel.isVisible():
+            self.progress_peek.hide()
+        else:
+            self.progress_peek.raise_()
 
     def _build_project_panel(self) -> QWidget:
         panel = QWidget()
@@ -493,6 +560,16 @@ class CodeLensWindow(QMainWindow):
         self.chunk_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.chunk_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.chunk_table.itemSelectionChanged.connect(self.on_chunk_selected)
+        self.chunk_table.horizontalHeader().sectionClicked.connect(self._chunk_header_clicked)
+        self._chunk_page_size = 200
+        self._chunk_page = 0
+        self._chunk_total = 0
+        self._chunk_version_id = None
+        self._chunk_paged = False
+        self._chunk_sort_key = "relative_path"
+        self._chunk_sort_desc = False
+        self._temporary_confidence_scores: dict[str, float] = {}
+        self._temporary_score_mode = ""
 
         ast_panel = QWidget()
         ast_panel.setObjectName("astPanel")
@@ -517,9 +594,21 @@ class CodeLensWindow(QMainWindow):
         self.chunk_filter.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.chunk_filter.textChanged.connect(self._apply_chunk_filter)
         ast_bar.addWidget(self.chunk_filter)
+        self.chunk_prev_button = QPushButton("上一页")
+        self.chunk_prev_button.setObjectName("ghostButton")
+        self.chunk_prev_button.clicked.connect(lambda: self._change_chunk_page(-1))
+        ast_bar.addWidget(self.chunk_prev_button)
+        self.chunk_page_label = QLabel("")
+        self.chunk_page_label.setObjectName("mutedLabel")
+        ast_bar.addWidget(self.chunk_page_label)
+        self.chunk_next_button = QPushButton("下一页")
+        self.chunk_next_button.setObjectName("ghostButton")
+        self.chunk_next_button.clicked.connect(lambda: self._change_chunk_page(1))
+        ast_bar.addWidget(self.chunk_next_button)
         ast_layout.addLayout(ast_bar)
         ast_layout.addWidget(self.chunk_table, 1)
-        self._apply_chunk_filter()
+        if not self._chunk_paged:
+            self._apply_chunk_filter()
 
         self.code_splitter = QSplitter(Qt.Orientation.Vertical)
         self.code_splitter.setObjectName("codeSplitter")
@@ -532,7 +621,8 @@ class CodeLensWindow(QMainWindow):
         self.code_splitter.setStretchFactor(1, 1)
         self.code_splitter.setCollapsible(0, False)
         self.code_splitter.setCollapsible(1, True)
-        self.code_splitter.setSizes([560, 220])
+        # AST 结果保留为可展开的追溯证据，默认折叠，主视图优先展示源码。
+        self.code_splitter.setSizes([760, 24])
         layout.addWidget(self.code_splitter, 1)
         return panel
 
@@ -763,6 +853,7 @@ class CodeLensWindow(QMainWindow):
     def _import_progress(self, stage: str, current: int, total: int) -> None:
         """在主线程更新进度面板和状态文字。"""
         self.progress_panel.update_progress(stage, current, total)
+        self._update_progress_peek(f"{stage} {current}/{total}" if total > 0 else f"{stage} {current}")
         self.statusBar().showMessage(
             f"{stage}：{current}/{total}" if total > 0 else f"{stage}：已处理 {current} 个文件"
         )
@@ -816,7 +907,7 @@ class CodeLensWindow(QMainWindow):
         elif name == "progress" and kind == "import":
             self._import_progress(*payload)
         elif name == "progress" and kind == "embedding":
-            self._embedding_progress(*payload)
+            self._embedding_progress(payload)
 
     def _task_result(self, kind, status, payload):
         if kind == "connection":
@@ -900,8 +991,17 @@ class CodeLensWindow(QMainWindow):
         FailedFilesDialog(failed, self).exec()
 
     def populate_chunks(self, version_id: str) -> None:
-        rows = self.repository.list_chunks(version_id)
-        self._fill_chunk_table([
+        self._clear_temporary_confidence()
+        self._chunk_paged = True
+        self._chunk_version_id = version_id
+        self._chunk_page = 0
+        self._chunk_sort_key = "relative_path"
+        self._chunk_sort_desc = False
+        self._refresh_chunk_page()
+
+    @staticmethod
+    def _chunk_records(rows) -> list[dict]:
+        return [
             {
                 "relative_path": row["relative_path"],
                 "language": row["language"],
@@ -914,7 +1014,45 @@ class CodeLensWindow(QMainWindow):
                 "absolute_path": row["absolute_path"],
             }
             for row in rows
-        ])
+        ]
+
+    def _refresh_chunk_page(self) -> None:
+        if not self._chunk_paged or not self._chunk_version_id:
+            return
+        keyword = self.chunk_filter.text().strip()
+        self._chunk_total = self.repository.count_chunks(self._chunk_version_id, keyword)
+        page_count = max(1, (self._chunk_total + self._chunk_page_size - 1) // self._chunk_page_size)
+        self._chunk_page = max(0, min(self._chunk_page, page_count - 1))
+        rows = self.repository.list_chunks_page(
+            self._chunk_version_id, self._chunk_page * self._chunk_page_size,
+            self._chunk_page_size, keyword, self._chunk_sort_key, self._chunk_sort_desc,
+        )
+        self._fill_chunk_table(self._chunk_records(rows))
+        start = self._chunk_page * self._chunk_page_size + 1 if self._chunk_total else 0
+        end = min((self._chunk_page + 1) * self._chunk_page_size, self._chunk_total)
+        page_text = f"第 {self._chunk_page + 1}/{page_count} 页" if self._chunk_total else "无结果"
+        self.chunk_page_label.setText(page_text)
+        self.chunk_prev_button.setEnabled(self._chunk_page > 0)
+        self.chunk_next_button.setEnabled(self._chunk_page + 1 < page_count)
+        self.chunk_count_label.setText(f"显示 {start}-{end} / {self._chunk_total} 个代码块" if self._chunk_total else "暂无代码块")
+
+    def _change_chunk_page(self, delta: int) -> None:
+        if not self._chunk_paged:
+            return
+        self._chunk_page += delta
+        self._refresh_chunk_page()
+
+    def _chunk_header_clicked(self, column: int) -> None:
+        if not self._chunk_paged or column > 6:
+            return
+        keys = ("relative_path", "language", "node_type", "symbol_name", "start_line", "end_line", "parse_mode")
+        key = keys[column]
+        if self._chunk_sort_key == key:
+            self._chunk_sort_desc = not self._chunk_sort_desc
+        else:
+            self._chunk_sort_key, self._chunk_sort_desc = key, False
+        self._chunk_page = 0
+        self._refresh_chunk_page()
 
     def _embedding_config(self) -> dict[str, str]:
         """读取本机 Embedding 配置，不从项目文件读取密钥。"""
@@ -1036,8 +1174,8 @@ class CodeLensWindow(QMainWindow):
         if not self._has_embedding_config():
             self.statusBar().showMessage("未配置 Embedding API Key")
             return
-        chunks = self.repository.list_chunks(self.current_version_id)
-        if not chunks:
+        chunk_count = self.repository.count_chunks(self.current_version_id)
+        if not chunk_count:
             QMessageBox.information(self, "没有代码块", "当前版本没有可向量化的代码块。")
             return
         cfg = self._embedding_config()
@@ -1052,10 +1190,26 @@ class CodeLensWindow(QMainWindow):
         self.vector_status_label.setText("向量：生成中")
         self.progress_panel.start("正在生成当前版本向量")
         self.tasks.start("embedding", lambda token, emit: workflows.embed(
-            self.embedding_service, self.vector_service, version_id, chunks, cfg, token, emit))
+            self.embedding_service, self.vector_service, version_id, None, cfg, token, emit))
 
-    def _embedding_progress(self, done: int, total: int) -> None:
+    def _embedding_progress(self, payload) -> None:
+        if isinstance(payload, dict):
+            state = {key: int(payload.get(key, 0)) for key in ("total", "reused", "generated", "remaining")}
+            self._embedding_progress_state = state
+            done = state["reused"] + state["generated"]
+            total = state["total"]
+            self.progress_panel.update_progress("向量化代码块", done, total)
+            self._update_progress_peek(
+                f"向量化 {done}/{total} · 已复用 {state['reused']} · 本次 {state['generated']} · 剩余 {state['remaining']}"
+            )
+            self.statusBar().showMessage(
+                f"向量化中：{done}/{total}（已复用 {state['reused']}，本次生成 {state['generated']}，剩余 {state['remaining']}）"
+            )
+            return
+        done, total = payload
+        self._embedding_progress_state = {"total": total, "reused": 0, "generated": done, "remaining": max(0, total - done)}
         self.progress_panel.update_progress("向量化代码块", done, total)
+        self._update_progress_peek(f"向量化 {done}/{total}")
         self.statusBar().showMessage(f"向量化中：{done}/{total}")
 
     def _embedding_finished(self, index) -> None:
@@ -1074,7 +1228,9 @@ class CodeLensWindow(QMainWindow):
     def _embedding_cancelled(self, message: str) -> None:
         self.refresh_vector_status()
         self.progress_panel.cancel_done(message)
-        self.statusBar().showMessage("向量化已取消")
+        generated = self._embedding_progress_state.get("generated", 0)
+        reused = self._embedding_progress_state.get("reused", 0)
+        self.statusBar().showMessage(f"向量化已取消，已保存 {generated} 个新向量，已复用 {reused} 个")
 
     def run_semantic_search(self) -> None:
         if not self.tasks.available:
@@ -1088,15 +1244,26 @@ class CodeLensWindow(QMainWindow):
         self.chat_panel.add_user(question)
         self.chat_panel.clear_question()
         self.statusBar().showMessage("正在检索代码…")
+        chat_cfg = self._chat_config()
         self.tasks.start("search", lambda token, emit: workflows.search(
-            self.embedding_service, self.vector_service, self.repository, version_id, question, cfg, token))
+            self.embedding_service, self.vector_service, self.repository, version_id, question, cfg, token,
+            self.chat_service, chat_cfg))
 
     def _search_finished(self, payload):
         rows, scores = payload["rows"], payload["scores"]
-        self._show_search_results(rows, scores)
+        confidence = payload.get("confidence_scores", scores)
+        score_mode = payload.get("score_mode", "vector_fallback")
+        self._show_search_results(rows, scores, confidence, score_mode)
         if rows:
-            self.chat_panel.add_note(f"语义检索返回 {len(rows)} 个代码块，已按相关度排序。")
-            self.chat_panel.add_evidence(self._evidence_items(rows, scores), title="检索结果（点击定位源码）")
+            if score_mode == "ai_weighted":
+                note = "AI 证据评分已应用：AI 70% + 向量 30%，结果按临时可信度排序。"
+            else:
+                note = "AI 证据评分不可用，临时可信度使用原始向量相似度。"
+            self.chat_panel.add_note(note)
+            self.chat_panel.add_evidence(
+                self._evidence_items(rows, scores, confidence, payload.get("analyses")),
+                title="检索结果（点击定位源码）",
+            )
         else:
             self.chat_panel.add_note("没有检索到相关代码块，可以换一种问法再试。")
         self.statusBar().showMessage(f"语义检索完成：返回 {len(rows)} 个结果")
@@ -1109,9 +1276,12 @@ class CodeLensWindow(QMainWindow):
         self.chat_panel.add_note("检索已停止")
         self.statusBar().showMessage("检索已停止")
 
-    def _evidence_items(self, rows, scores: dict[str, float], limit: int | None = None) -> list[dict]:
+    def _evidence_items(self, rows, scores: dict[str, float], confidence: dict[str, float] | None = None,
+                        analyses: dict[str, dict] | None = None, limit: int | None = None) -> list[dict]:
         """把代码块行和相似度整理成证据卡片需要的数据。"""
         selected = rows if limit is None else rows[:limit]
+        confidence = confidence or scores
+        analyses = analyses or {}
         items = []
         for number, row in enumerate(selected, 1):
             items.append({
@@ -1121,12 +1291,40 @@ class CodeLensWindow(QMainWindow):
                 "symbol": row["symbol_name"] or "未命名",
                 "start_line": row["start_line"],
                 "end_line": row["end_line"],
-                "score": float(scores.get(row["chunk_id"], 0.0)),
+                "score": float(confidence.get(row["chunk_id"], scores.get(row["chunk_id"], 0.0))),
+                "final_score": float(confidence.get(row["chunk_id"], scores.get(row["chunk_id"], 0.0))),
+                "vector_score": float(scores.get(row["chunk_id"], 0.0)),
+                "ai_score": analyses.get(row["chunk_id"], {}).get("ai_score"),
+                "reason": analyses.get(row["chunk_id"], {}).get("reason", ""),
                 "absolute_path": row["absolute_path"],
             })
         return items
 
-    def _show_search_results(self, rows, scores: dict[str, float]) -> None:
+    def _set_temporary_confidence(self, scores: dict[str, float], mode: str) -> None:
+        self._temporary_confidence_scores = dict(scores)
+        self._temporary_score_mode = mode
+        self.chunk_table.setColumnCount(9)
+        labels = ["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源", "相似度",
+                  "可信度（AI 70% + 向量 30%）" if mode == "ai_weighted" else "可信度（向量相似度）"]
+        self.chunk_table.setHorizontalHeaderLabels(labels)
+
+    def _clear_temporary_confidence(self) -> None:
+        self._temporary_confidence_scores = {}
+        self._temporary_score_mode = ""
+        if hasattr(self, "chunk_table"):
+            self.chunk_table.setColumnCount(8)
+            self.chunk_table.setHorizontalHeaderLabels(
+                ["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源", "相似度"]
+            )
+
+    def _show_search_results(self, rows, scores: dict[str, float],
+                             confidence: dict[str, float] | None = None,
+                             score_mode: str = "vector_fallback") -> None:
+        self._set_temporary_confidence(confidence or scores, score_mode)
+        self._chunk_paged = False
+        self.chunk_prev_button.setEnabled(False)
+        self.chunk_next_button.setEnabled(False)
+        self.chunk_page_label.setText("")
         self._fill_chunk_table([
             {
                 "relative_path": row["relative_path"],
@@ -1137,12 +1335,13 @@ class CodeLensWindow(QMainWindow):
                 "end_line": row["end_line"],
                 "parse_mode": row["parse_mode"],
                 "score": float(scores.get(row["chunk_id"], 0.0)),
+                "confidence": float((confidence or scores).get(row["chunk_id"], 0.0)),
                 "absolute_path": row["absolute_path"],
             }
             for row in rows
         ])
-        # 检索结果按相似度从高到低排列，最相关的代码块排在最前。
-        self.chunk_table.sortItems(7, Qt.SortOrder.DescendingOrder)
+        # 搜索结果按临时可信度从高到低排列。
+        self.chunk_table.sortItems(8, Qt.SortOrder.DescendingOrder)
 
     def _fill_chunk_table(self, records: list[dict]) -> None:
         """统一填充 AST 表格；填充期间关闭排序和信号，避免行序跳动和误触发定位。"""
@@ -1154,8 +1353,9 @@ class CodeLensWindow(QMainWindow):
             self.chunk_table.insertRow(index)
             self._set_chunk_row(index, record)
         self.chunk_table.blockSignals(False)
-        self.chunk_table.setSortingEnabled(True)
-        self._apply_chunk_filter()
+        self.chunk_table.setSortingEnabled(not self._chunk_paged)
+        if not self._chunk_paged:
+            self._apply_chunk_filter()
 
     def _set_chunk_row(self, index: int, record: dict) -> None:
         for column, key in enumerate(("relative_path", "language", "node_type", "symbol_name")):
@@ -1173,9 +1373,18 @@ class CodeLensWindow(QMainWindow):
         if record.get("score") is not None:
             score_item.setData(Qt.ItemDataRole.DisplayRole, float(record["score"]))
         self.chunk_table.setItem(index, 7, score_item)
+        if self.chunk_table.columnCount() > 8:
+            confidence_item = QTableWidgetItem()
+            if record.get("confidence") is not None:
+                confidence_item.setData(Qt.ItemDataRole.DisplayRole, float(record["confidence"]))
+            self.chunk_table.setItem(index, 8, confidence_item)
 
     def _apply_chunk_filter(self) -> None:
         """按路径、语言、节点类型、符号名和解析方式过滤表格行。"""
+        if self._chunk_paged:
+            self._chunk_page = 0
+            self._refresh_chunk_page()
+            return
         keyword = self.chunk_filter.text().strip().lower()
         visible = 0
         for row in range(self.chunk_table.rowCount()):
@@ -1358,8 +1567,18 @@ class CodeLensWindow(QMainWindow):
             self.statusBar().showMessage("回答保存失败，未写入问答记录")
             return
         self.current_conversation_id = conversation_id
-        self._show_search_results(payload["rows"], payload["scores"])
-        self.chat_panel.finish_stream(payload["answer"], level, reason, payload["average_score"])
+        self._show_search_results(
+            payload["rows"], payload["scores"], payload.get("confidence_scores", payload["scores"]),
+            payload.get("score_mode", "vector_fallback"),
+        )
+        evidence_mode = payload.get("evidence_mode", "normal")
+        if evidence_mode == "low_confidence":
+            self.chat_panel.finish_stream(payload["answer"], None, "", None)
+            self.chat_panel.add_note(
+                f"本次 AI 分析认为候选代码与当前问题关联度较低，未展示代码引用（候选 {len(payload['rows'])} 个）。"
+            )
+        else:
+            self.chat_panel.finish_stream(payload["answer"], level, reason, payload["average_score"])
         rows_by_chunk = {row["chunk_id"]: dict(row) for row in payload["rows"]}
         items = []
         for item in payload["evidence"]:
@@ -1367,7 +1586,20 @@ class CodeLensWindow(QMainWindow):
             entry["absolute_path"] = rows_by_chunk.get(item["chunk_id"], {}).get("absolute_path", "")
             items.append(entry)
         self.chat_panel.add_evidence(items)
-        self.statusBar().showMessage(f"问答完成：引用 {len(payload['evidence'])} 个代码块")
+        if payload.get("ai_available"):
+            self.statusBar().showMessage(
+                f"问答完成：AST 候选 8，AI 筛选 {payload.get('ai_selected_count', 0)}，"
+                f"展示 {payload.get('displayed_count', 0)} 个代码块"
+            )
+        else:
+            reason = payload.get("ai_fallback_reason") or "AI 证据评分不可用"
+            self.chat_panel.add_note(
+                f"{reason}，当前回答使用向量相关度排序；可信度仅表示检索相关性。",
+                tone="warning",
+            )
+            self.statusBar().showMessage(
+                f"问答完成：引用 {len(payload['evidence'])} 个代码块（使用向量相关度）"
+            )
 
     def _answer_failed(self, message: str) -> None:
         self.chat_panel.fail_stream(message)

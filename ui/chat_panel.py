@@ -239,11 +239,17 @@ class EvidenceCard(QFrame):
         path = item.get("path", "")
         start_line = item.get("start_line", 0)
         end_line = item.get("end_line", 0)
-        score = float(item.get("score", 0.0) or 0.0)
+        score = float(item.get("final_score", item.get("score", 0.0)) or 0.0)
+        vector_score = item.get("vector_score", item.get("score"))
+        ai_score = item.get("ai_score")
 
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setToolTip(f"点击定位到 {path}:{start_line}-{end_line}")
+        tooltip = f"点击定位到 {path}:{start_line}-{end_line}"
+        reason = item.get("reason", "")
+        if reason:
+            tooltip += f"\n可信度依据：{reason}"
+        self.setToolTip(tooltip)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
@@ -256,9 +262,15 @@ class EvidenceCard(QFrame):
         head.addWidget(badge)
         symbol = QLabel(item.get("symbol") or "未命名")
         symbol.setObjectName("evidenceSymbol")
+        symbol.setMinimumWidth(0)
         head.addWidget(symbol, 1)
-        score_label = QLabel(f"相似度 {score:.4f}")
+        if ai_score is not None:
+            score_label = QLabel(f"可信度 {score:.2f} · AI {float(ai_score):.2f} · 向量 {float(vector_score or 0):.2f}")
+        else:
+            score_label = QLabel(f"相似度 {score:.4f}")
         score_label.setObjectName("evidenceScore")
+        score_label.setMinimumWidth(0)
+        score_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         head.addWidget(score_label)
         layout.addLayout(head)
 
@@ -274,6 +286,11 @@ class EvidenceCard(QFrame):
         bar.setTextVisible(False)
         bar.setFixedHeight(5)
         layout.addWidget(bar)
+        if reason:
+            rationale = QLabel(reason)
+            rationale.setObjectName("mutedLabel")
+            rationale.setWordWrap(True)
+            layout.addWidget(rationale)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API name
         if event.button() == Qt.MouseButton.LeftButton:
@@ -451,13 +468,14 @@ class ChatPanel(QWidget):
             self._stream_bubble.body.set_markdown("".join(self._stream_parts))
             self._scroll_to_bottom()
 
-    def finish_stream(self, text: str, level: str, reason: str, score: float) -> None:
+    def finish_stream(self, text: str, level: str | None, reason: str, score: float | None) -> None:
         self._stream_timer.stop()
         if self._stream_bubble is None:
             self.add_assistant(text, level, reason, score)
         else:
             self._stream_bubble.body.set_markdown(text)
-            self._stream_bubble.set_level(level, reason, score)
+            if level:
+                self._stream_bubble.set_level(level, reason, score)
             self._stream_label.hide()
         self._reset_stream()
         self._scroll_to_bottom()
@@ -609,6 +627,8 @@ class ChatPanel(QWidget):
         # 用户短消息按内容收缩，长消息最多占消息区的四分之三。
         # 系统回答保持较宽展示，窗口缩放时两者都会重新排版。
         user_limit = max(48, min(available, int(available * 0.75)))
+        # Use the full chat width on narrow panels so Markdown and evidence
+        # explanations can wrap instead of leaving a large empty gutter.
         assistant_width = max(80, min(available, int(available * 0.82)))
         for widget in self._sized_widgets:
             # 使用最大宽度而不是固定宽度，避免一条历史消息把整个 Chat 面板的
@@ -623,6 +643,10 @@ class ChatPanel(QWidget):
             elif isinstance(widget, AssistantBubble):
                 # 回答气泡保持宽展示，避免 Markdown 内容被压成窄列。
                 widget.setFixedWidth(assistant_width)
+                # The layout may apply the new bubble width on the next Qt
+                # pass. Recalculate once more after geometry propagation so
+                # narrow panels do not retain a stale, oversized body height.
+                QTimer.singleShot(0, widget.body._sync_height)
             elif isinstance(widget, ProgressBubble):
                 progress_limit = max(160, min(available, int(available * 0.6)))
                 widget.setMaximumWidth(widget.preferred_width(progress_limit))

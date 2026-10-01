@@ -124,9 +124,16 @@ QGroupBox QLabel { background: transparent; }
 #fieldError { color: @error; }
 
 /* ---------- 任务进度面板 ---------- */
-#progressPanel { background: @surface; border: 1px solid @border; border-radius: 12px; }
+#progressPanel { background: @surface; background-color: @surface; border: 1px solid @border; border-radius: 12px; }
+#progressHeader { background: @border; border-top-left-radius: 11px; border-top-right-radius: 11px; }
+#progressBody { background: transparent; }
 #progressPanel QLabel { background: transparent; }
 #progressTitle { font-weight: 600; color: @text; }
+#progressCollapseButton { background: transparent; color: @muted; border: none; font-size: 18px; font-weight: 400; padding: 0; min-width: 38px; max-width: 38px; min-height: 22px; max-height: 22px; }
+#progressCollapseButton:hover { color: @text; background: @hover; border-radius: 6px; }
+#progressPeek { background: @surface; background-color: @surface; color: @text; border: 1px solid @border; border-radius: 9px; padding: 5px 10px; text-align: left; }
+#progressPeek:hover { background: @hover; border-color: @accent; }
+#progressDragHandle { background: @border; border-radius: 3px; }
 #taskBar { background: @border; border: none; border-radius: 3px; }
 #taskBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 @accent, stop:1 @accent); border-radius: 3px; }
 """

@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import time
 import asyncio
+import hashlib
+import struct
 from typing import Any, Callable
 
 from .models import CodeChunk, EmbeddingResult
+from .models import EMBEDDING_TEXT_VERSION
 
 
 def chunk_text(chunk: Any) -> str:
@@ -28,6 +31,27 @@ def chunk_text(chunk: Any) -> str:
     content = (content or "")[:32000]
     return (f"文件路径：{relative_path}\n语言：{language}\n节点类型：{node_type}\n"
             f"符号名称：{symbol or '未命名'}\n父级符号：{parent or '无'}\n源码：\n{content}")
+
+
+def embedding_input_hash(chunk: Any) -> str:
+    return hashlib.sha256(chunk_text(chunk).encode("utf-8")).hexdigest()
+
+
+def embedding_cache_key(input_hash: str, model: str, dimensions: int,
+                        text_version: int = EMBEDDING_TEXT_VERSION) -> str:
+    value = f"{input_hash}\0{model}\0{dimensions}\0{text_version}"
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def pack_vector(vector: list[float]) -> bytes:
+    return struct.pack(f"<{len(vector)}f", *vector)
+
+
+def unpack_vector(data: bytes, length: int) -> list[float]:
+    expected = int(length) * 4
+    if len(data) != expected:
+        raise ValueError("向量缓存长度不匹配")
+    return list(struct.unpack(f"<{length}f", data))
 
 
 class EmbeddingService:
@@ -93,19 +117,22 @@ class EmbeddingService:
         factory = self.async_client_factory or AsyncOpenAI
         client = factory(api_key=api_key, base_url=base_url, timeout=60.0, max_retries=0)
         try:
-            for attempt in range(self.retries + 1):
-                try:
-                    response = await client.embeddings.create(
-                        model=model, input=texts, dimensions=dimensions, encoding_format="float",
-                    )
-                    data = sorted(response.data, key=lambda item: item.index)
-                    return [list(map(float, item.embedding)) for item in data]
-                except Exception as exc:
-                    if attempt == self.retries:
-                        raise RuntimeError(f"Embedding 接口调用失败：{type(exc).__name__}") from exc
-                    await asyncio.sleep(0.8 * (attempt + 1))
+            return await self._arequest_with_client(client, texts, model, dimensions)
         finally:
             await client.close()
+
+    async def _arequest_with_client(self, client, texts, model, dimensions):
+        for attempt in range(self.retries + 1):
+            try:
+                response = await client.embeddings.create(
+                    model=model, input=texts, dimensions=dimensions, encoding_format="float",
+                )
+                data = sorted(response.data, key=lambda item: item.index)
+                return [list(map(float, item.embedding)) for item in data]
+            except Exception as exc:
+                if attempt == self.retries:
+                    raise RuntimeError(f"Embedding 接口调用失败：{type(exc).__name__}") from exc
+                await asyncio.sleep(0.8 * (2 ** attempt))
 
     async def aembed_query(self, query, api_key, base_url, model="text-embedding-v4", dimensions=1024):
         if not query.strip():
@@ -116,15 +143,41 @@ class EmbeddingService:
         return vectors[0]
 
     async def aembed_chunks(self, chunks, api_key, base_url, model="text-embedding-v4", dimensions=1024):
+        results = []
+        async for batch_results in self.aembed_batches(chunks, api_key, base_url, model, dimensions, concurrency=1):
+            results.extend(batch_results)
+        return results
+
+    async def aembed_batches(self, chunks, api_key, base_url, model="text-embedding-v4", dimensions=1024,
+                             concurrency: int = 4):
+        """共享一个客户端并发处理批次；每次 yield 一个已完成批次，便于断点保存。"""
         if not api_key.strip() or not base_url.strip():
             raise ValueError("请先配置 Embedding API Key 和接口地址")
-        results = []
-        for start in range(0, len(chunks), self.batch_size):
-            batch = chunks[start:start + self.batch_size]
-            vectors = await self._arequest([chunk_text(item) for item in batch], api_key, base_url, model, dimensions)
+        from openai import AsyncOpenAI
+        factory = self.async_client_factory or AsyncOpenAI
+        client = factory(api_key=api_key, base_url=base_url, timeout=60.0, max_retries=0)
+        batches = [chunks[start:start + self.batch_size] for start in range(0, len(chunks), self.batch_size)]
+        semaphore = asyncio.Semaphore(max(1, int(concurrency)))
+
+        async def run_batch(batch):
+            async with semaphore:
+                vectors = await self._arequest_with_client(client, [chunk_text(item) for item in batch], model, dimensions)
             if len(vectors) != len(batch):
                 raise RuntimeError("Embedding 接口返回数量与请求数量不一致")
+            result = []
             for item, vector in zip(batch, vectors):
                 values = vars(item) if isinstance(item, CodeChunk) else dict(item)
-                results.append(EmbeddingResult(values["chunk_id"], values["chunk_hash"], vector, model, dimensions))
-        return results
+                result.append(EmbeddingResult(values["chunk_id"], values["chunk_hash"], vector, model, dimensions))
+            return result
+
+        tasks = [asyncio.create_task(run_batch(batch)) for batch in batches]
+        try:
+            for task in asyncio.as_completed(tasks):
+                yield await task
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        finally:
+            await client.close()
