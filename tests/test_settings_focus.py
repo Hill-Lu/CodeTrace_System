@@ -82,7 +82,6 @@ class SettingsFocusTests(unittest.TestCase):
         self.dialog._fields["chat/url"].clear()
         self.dialog._fields["chat/model"].clear()
         self.dialog._secrets["chat/key"].edit.clear()
-        self.dialog._fields["embedding/workspace_id"].clear()
         self.dialog._fields["embedding/url"].clear()
         self.dialog._secrets["embedding/key"].edit.clear()
         self.dialog.save()
@@ -90,7 +89,6 @@ class SettingsFocusTests(unittest.TestCase):
         self.assertEqual(self.settings.value("chat/url", ""), "")
         self.assertEqual(self.settings.value("chat/model", ""), "")
         self.assertEqual(self.settings.value("chat/key", ""), "")
-        self.assertEqual(self.settings.value("embedding/workspace_id", ""), "")
         self.assertEqual(self.settings.value("embedding/url", ""), "")
         self.assertEqual(self.settings.value("embedding/key", ""), "")
 
@@ -107,7 +105,6 @@ class SettingsFocusTests(unittest.TestCase):
     def test_empty_address_never_starts_connection_test(self):
         for kind in ("chat", "embedding"):
             self.dialog._fields[f"{kind}/url"].setText("   ")
-            self.dialog._fields["embedding/workspace_id"].setText("workspace")
             with patch.object(self.dialog.tasks, "start") as start:
                 self.dialog.run_connection_test(kind)
                 start.assert_not_called()

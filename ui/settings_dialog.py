@@ -144,10 +144,7 @@ class SettingsDialog(QDialog):
     def _build_embedding_group(self) -> QGroupBox:
         group = QGroupBox("Embedding 模型（代码向量化与语义检索）")
         form = self._new_form(group)
-        workspace = str(self.settings.value("embedding/workspace_id", "") or "")
         stored_url = str(self.settings.value("embedding/url", "") or "")
-        self._add_field(form, "embedding/workspace_id", "百炼 WorkspaceId", workspace,
-                        "没有工作空间时留空")
         self._add_field(form, "embedding/url", "Embedding API 地址", stored_url,
                         "请输入阿里云百炼 Embedding API 地址")
         model_field = self._add_field(form, "embedding/model", "Embedding 模型",
@@ -225,14 +222,12 @@ class SettingsDialog(QDialog):
     # -------------------------------------------------------------- 数据收集
 
     def _collect(self) -> dict[str, str]:
-        workspace = self._fields["embedding/workspace_id"].text().strip()
         # 空地址就是未配置，不推导或补全请求地址。
         embedding_url = self._fields["embedding/url"].text().strip()
         return {
             "chat/url": self._fields["chat/url"].text().strip(),
             "chat/model": self._fields["chat/model"].text().strip(),
             "chat/key": self._secrets["chat/key"].text().strip(),
-            "embedding/workspace_id": workspace,
             "embedding/url": embedding_url,
             "embedding/model": "text-embedding-v4",
             "embedding/key": self._secrets["embedding/key"].text().strip(),
