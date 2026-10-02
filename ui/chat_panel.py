@@ -158,6 +158,12 @@ class AssistantBubble(QFrame):
             note.setWordWrap(True)
             self._layout.addWidget(note)
 
+    def set_analysis_note(self, text: str) -> None:
+        note = QLabel(text)
+        note.setObjectName("chatAnalysisNote")
+        note.setWordWrap(True)
+        self._layout.addWidget(note)
+
 
 class ProgressBubble(QFrame):
     """生成中的占位气泡，带圆形加载动画。"""
@@ -225,6 +231,45 @@ class SystemNote(QLabel):
         self.setWordWrap(True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+
+class WelcomeCard(QFrame):
+    """无对话时展示的紧凑功能欢迎卡。"""
+
+    example_requested = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("chatWelcomeCard")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 22, 18, 18)
+        layout.setSpacing(9)
+        icon_label = QLabel()
+        icon_label.setObjectName("chatWelcomeIcon")
+        icon_label.setPixmap(icon("robot", ACCENT, 28).pixmap(28, 28))
+        icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(icon_label, 0, Qt.AlignmentFlag.AlignHCenter)
+        title = QLabel("你好，我可以帮你理解这个项目")
+        title.setObjectName("chatWelcomeTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(title)
+        intro = QLabel("检索代码结构、分析调用关系，并用可追溯证据回答问题。")
+        intro.setObjectName("mutedLabel")
+        intro.setWordWrap(True)
+        intro.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(intro)
+        for text in ("代码检索与调用链分析", "Bug 定位与实现逻辑解释", "引用证据与源码定位"):
+            item = QLabel(f"✓  {text}")
+            item.setObjectName("chatWelcomeItem")
+            layout.addWidget(item)
+        examples = QHBoxLayout()
+        examples.setSpacing(6)
+        for question in ("这个项目的用户登录流程在哪里？", "这里的核心调用链是什么？"):
+            button = QPushButton(question)
+            button.setObjectName("chatExampleButton")
+            button.clicked.connect(lambda _checked=False, value=question: self.example_requested.emit(value))
+            examples.addWidget(button)
+        layout.addLayout(examples)
 
 
 class EvidenceCard(QFrame):
@@ -318,6 +363,7 @@ class ChatPanel(QWidget):
     clear_requested = Signal()
     stop_requested = Signal()
     evidence_activated = Signal(dict)
+    example_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -328,6 +374,7 @@ class ChatPanel(QWidget):
         self._rows: list[QWidget] = []
         self._sized_widgets: list[QWidget] = []
         self._busy_row: QWidget | None = None
+        self._welcome: WelcomeCard | None = None
         self._stream_bubble: AssistantBubble | None = None
         self._stream_label: QLabel | None = None
         self._stream_parts: list[str] = []
@@ -337,8 +384,8 @@ class ChatPanel(QWidget):
         self._stream_timer.timeout.connect(self._flush_stream)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(9)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
 
         header = QHBoxLayout()
         header.setSpacing(7)
@@ -468,14 +515,17 @@ class ChatPanel(QWidget):
             self._stream_bubble.body.set_markdown("".join(self._stream_parts))
             self._scroll_to_bottom()
 
-    def finish_stream(self, text: str, level: str | None, reason: str, score: float | None) -> None:
+    def finish_stream(self, text: str, level: str | None, reason: str, score: float | None,
+                      analysis_note: str = "") -> None:
         self._stream_timer.stop()
         if self._stream_bubble is None:
-            self.add_assistant(text, level, reason, score)
+            self.add_assistant(text, level, reason, score, analysis_note)
         else:
             self._stream_bubble.body.set_markdown(text)
             if level:
                 self._stream_bubble.set_level(level, reason, score)
+            if analysis_note:
+                self._stream_bubble.set_analysis_note(analysis_note)
             self._stream_label.hide()
         self._reset_stream()
         self._scroll_to_bottom()
@@ -511,7 +561,13 @@ class ChatPanel(QWidget):
 
     def reset_hint(self, text: str) -> None:
         self._clear_feed()
-        self.add_note(text)
+        self._welcome = WelcomeCard()
+        self._welcome.example_requested.connect(self._set_example_question)
+        self._add_row(self._welcome, None)
+
+    def _set_example_question(self, text: str) -> None:
+        self.input.setPlainText(text)
+        self.input.setFocus()
 
     def clear(self) -> None:
         self._clear_feed()
@@ -528,10 +584,13 @@ class ChatPanel(QWidget):
         level: str | None = None,
         reason: str = "",
         average_score: float | None = None,
+        analysis_note: str = "",
     ) -> None:
         bubble = AssistantBubble(markdown)
         if level:
             bubble.set_level(level, reason, average_score)
+        if analysis_note:
+            bubble.set_analysis_note(analysis_note)
         self._add_row(bubble, False)
 
     def add_evidence(self, items: list[dict[str, Any]], title: str = "引用证据（点击定位源码）") -> None:
@@ -619,6 +678,7 @@ class ChatPanel(QWidget):
         self._rows.clear()
         self._sized_widgets.clear()
         self._busy_row = None
+        self._welcome = None
 
     def _apply_widths(self) -> None:
         available = self.scroll.viewport().width()

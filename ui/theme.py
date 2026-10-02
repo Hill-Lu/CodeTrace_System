@@ -32,10 +32,8 @@ QStatusBar::item { border: none; }
 /* ---------- 顶部装饰与品牌区 ---------- */
 #accentStrip { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 @accent, stop:0.55 @accent, stop:1 @accent); }
 #workspace { background: @canvas; }
-#appHeader { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @surface, stop:1 @raised); border: 1px solid @border; border-radius: 14px; }
-#appHeader QLabel { background: transparent; }
-#appLogo { background: transparent; }
-#pageTitle { font-size: 21px; font-weight: 700; color: @text; }
+#workspaceToolbar { background: transparent; }
+#workspaceToolbar QLabel { background: transparent; }
 #mutedLabel { color: @muted; }
 #projectBadge { background: @hover; color: @accent_hover; border: 1px solid @hover; border-radius: 13px; padding: 6px 13px; font-weight: 600; }
 
@@ -45,7 +43,7 @@ QStatusBar::item { border: none; }
 #panelToggle:checked { background: @surface; color: @accent_hover; border-color: @hover; font-weight: 600; }
 
 /* ---------- 三栏卡片 ---------- */
-#panel, #chatPanel { background: @surface; border: 1px solid @border; border-radius: 14px; }
+#panel, #chatPanel { background: @surface; border: 1px solid @border; border-radius: 8px; }
 #sectionTitle { font-size: 13px; font-weight: 600; color: @text; }
 #sectionHeading, #sectionHeading QLabel, #sectionIcon { background: transparent; }
 QFrame#panelDivider { background: @border; border: none; }
@@ -61,8 +59,8 @@ QPushButton:disabled { background: @border; color: @on_accent; }
 #ghostButton:disabled { background: @raised; color: @muted; border-color: @border; }
 
 /* ---------- 分隔条与滚动条 ---------- */
-#mainSplitter::handle { background: @border; width: 8px; margin: 8px 2px; border-radius: 4px; }
-#mainSplitter::handle:hover { background: @scroll; }
+#mainSplitter::handle { background: @border; width: 3px; margin: 0; border-radius: 0; }
+#mainSplitter::handle:hover { background: @accent; }
 #codeSplitter::handle { background: @border; height: 8px; margin: 3px 0; border-radius: 4px; }
 #codeSplitter::handle:hover { background: @scroll; }
 QScrollBar:vertical { background: transparent; width: 12px; margin: 3px; border-radius: 6px; }
@@ -96,8 +94,15 @@ QLineEdit:focus { border-color: @accent; }
 #chatBubbleAssistant { background: @surface; border: 1px solid @border; border-radius: 12px; }
 #systemReplyIcon { background: @raised; border: 1px solid @border; border-radius: 14px; }
 #chatBubbleAssistantText { background: transparent; color: @text; }
+#chatWelcomeCard { background: @surface; border: 1px solid @border; border-radius: 12px; }
+#chatWelcomeIcon { background: @hover; border: 1px solid @border; border-radius: 20px; padding: 7px; }
+#chatWelcomeTitle { color: @text; font-size: 16px; font-weight: 700; }
+#chatWelcomeItem { color: @muted; padding: 1px 0; }
+#chatExampleButton { background: @raised; color: @accent_hover; border: 1px solid @border; border-radius: 8px; padding: 7px 8px; font-weight: 500; }
+#chatExampleButton:hover { background: @hover; border-color: @accent; }
 #chatSystemNote { background: transparent; color: @muted; }
 #chatSystemNoteError { background: transparent; color: @error; }
+#chatAnalysisNote { background: @raised; color: @muted; border-radius: 7px; padding: 6px 8px; }
 #evidenceCard { background: @raised; border: 1px solid @hover; border-radius: 10px; }
 #evidenceCard:hover { background: @hover; border-color: @scroll; }
 #evidenceCard:focus { border-color: @accent; }

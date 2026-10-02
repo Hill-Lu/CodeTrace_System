@@ -1,4 +1,4 @@
-"""顶部品牌区：应用徽标、标题、分段式面板开关和项目徽章。"""
+"""菜单栏右侧的紧凑工作区工具条。"""
 
 from __future__ import annotations
 
@@ -8,12 +8,9 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QVBoxLayout,
     QWidget,
 )
 
-from .icons import logo_pixmap
-from .theme import current_colors
 
 
 PANEL_LABELS = (("项目", 0), ("代码", 1), ("问答", 2))
@@ -26,29 +23,11 @@ class AppHeader(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("appHeader")
+        self.setObjectName("workspaceToolbar")
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(18, 14, 18, 14)
-        layout.setSpacing(14)
-
-        logo = QLabel()
-        logo.setObjectName("appLogo")
-        logo.setPixmap(logo_pixmap(42))
-        logo.setFixedSize(42, 42)
-        layout.addWidget(logo)
-
-        texts = QVBoxLayout()
-        texts.setContentsMargins(0, 0, 0, 0)
-        texts.setSpacing(2)
-        title = QLabel("代码语义检索工作台")
-        title.setObjectName("pageTitle")
-        subtitle = QLabel("AST 分块 · Embedding 向量化 · FAISS 检索 · 可追溯问答")
-        subtitle.setObjectName("mutedLabel")
-        texts.addWidget(title)
-        texts.addWidget(subtitle)
-        layout.addLayout(texts)
-        layout.addStretch()
+        layout.setContentsMargins(4, 2, 6, 2)
+        layout.setSpacing(6)
 
         segment = QFrame()
         segment.setObjectName("panelSegment")
@@ -67,13 +46,12 @@ class AppHeader(QWidget):
             segment_layout.addWidget(button)
         layout.addWidget(segment)
 
-        self.project_label = QLabel("未打开项目")
+        self.project_label = QLabel("未打开项目 · v—")
         self.project_label.setObjectName("projectBadge")
         layout.addWidget(self.project_label)
 
     def set_project(self, text: str) -> None:
-        self.project_label.setText(text or "未打开项目")
+        self.project_label.setText(text or "未打开项目 · v—")
 
     def refresh_theme(self):
-        colors = current_colors()
-        self.findChild(QLabel, "appLogo").setPixmap(logo_pixmap(42, colors["accent"], colors["accent_hover"]))
+        self.update()

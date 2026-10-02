@@ -31,6 +31,16 @@ def _pixmap(name: str, color: str, size: int) -> QPixmap:
     if name == "folder":
         painter.drawRoundedRect(_rect(painter, 3, 8, 18, 12, scale), 2 * scale, 2 * scale)
         painter.drawRoundedRect(_rect(painter, 3, 5, 8, 5, scale), 1.5 * scale, 1.5 * scale)
+    elif name == "file":
+        path = QPainterPath(point(6, 3))
+        path.lineTo(point(15, 3))
+        path.lineTo(point(19, 7))
+        path.lineTo(point(19, 21))
+        path.lineTo(point(6, 21))
+        path.closeSubpath()
+        painter.drawPath(path)
+        painter.drawLine(point(15, 3), point(15, 7))
+        painter.drawLine(point(15, 7), point(19, 7))
     elif name == "archive":
         painter.drawRoundedRect(_rect(painter, 4, 4, 16, 16, scale), 2.5 * scale, 2.5 * scale)
         painter.drawLine(point(12, 4), point(12, 9))
@@ -123,6 +133,23 @@ class _ThemedIconEngine(QIconEngine):
 def icon(name: str, color: str = "#475569", size: int = 16) -> QIcon:
     """按名称生成图标；未知名称返回空图标而不抛异常。"""
     return QIcon(_ThemedIconEngine(name, color))
+
+
+FILE_ICON_COLORS = {
+    ".py": "#3776AB", ".java": "#E76F00", ".js": "#D6A700", ".jsx": "#61DAFB",
+    ".ts": "#3178C6", ".tsx": "#3178C6", ".json": "#2E9E5B", ".yaml": "#CB171E",
+    ".yml": "#CB171E", ".md": "#64748B", ".c": "#5C6BC0", ".h": "#5C6BC0",
+    ".cpp": "#00599C", ".hpp": "#00599C", ".cs": "#68217A", ".go": "#00ADD8",
+    ".rs": "#CE422B", ".kt": "#7F52FF", ".kts": "#7F52FF",
+}
+
+
+def file_icon(path_or_name: str, size: int = 16) -> QIcon:
+    """返回按扩展名配色的文件图标。"""
+    from pathlib import Path
+
+    suffix = Path(path_or_name).suffix.lower()
+    return icon("file", FILE_ICON_COLORS.get(suffix, "#64748B"), size)
 
 
 def logo_pixmap(size: int = 40, start: str = "#2563EB", end: str = "#7C3AED") -> QPixmap:

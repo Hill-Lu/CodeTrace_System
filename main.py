@@ -48,7 +48,7 @@ from ui.chat_panel import ChatPanel
 from ui.code_highlighter import CodeHighlighter, HighlightTheme, language_for_path
 from ui.failed_files_dialog import FailedFilesDialog
 from ui.app_header import AppHeader
-from ui.icons import icon
+from ui.icons import file_icon, icon
 from ui.settings_dialog import SettingsDialog
 from ui.task_progress import ProgressPanel, ProgressPeek
 from ui.theme import ACCENT, apply_application_theme, current_colors, load_theme, SYNTAX_LABELS
@@ -352,6 +352,12 @@ class CodeLensWindow(QMainWindow):
         guide_action.setShortcut("F1")
         guide_action.triggered.connect(self.open_guide)
 
+        self.header = AppHeader()
+        self.header.panel_toggled.connect(self.toggle_panel)
+        self.panel_buttons = self.header.panel_buttons
+        self.project_label = self.header.project_label
+        self.menuBar().setCornerWidget(self.header, Qt.Corner.TopRightCorner)
+
     def _build_ui(self) -> None:
         self.setStatusBar(QStatusBar(self))
         central = QWidget()
@@ -368,15 +374,9 @@ class CodeLensWindow(QMainWindow):
         body = QWidget()
         body.setObjectName("workspace")
         root = QVBoxLayout(body)
-        root.setContentsMargins(16, 12, 16, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(8, 6, 8, 6)
+        root.setSpacing(4)
         outer.addWidget(body, 1)
-
-        self.header = AppHeader()
-        self.header.panel_toggled.connect(self.toggle_panel)
-        self.panel_buttons = self.header.panel_buttons
-        self.project_label = self.header.project_label
-        root.addWidget(self.header)
 
         self.status_dot = QLabel("● 就绪")
         self.status_dot.setObjectName("statusDot")
@@ -485,8 +485,8 @@ class CodeLensWindow(QMainWindow):
         panel = QWidget()
         panel.setObjectName("panel")
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(9)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
         heading = QHBoxLayout()
         heading.addWidget(section_heading("项目文件", "folder"))
         heading.addStretch()
@@ -522,9 +522,13 @@ class CodeLensWindow(QMainWindow):
         panel = QWidget()
         panel.setObjectName("panel")
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(9)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
         bar = QHBoxLayout()
+        self.file_icon_label = QLabel()
+        self.file_icon_label.setFixedSize(18, 18)
+        self.file_icon_label.hide()
+        bar.addWidget(self.file_icon_label)
         self.file_title = QLabel("代码预览")
         self.file_title.setObjectName("sectionTitle")
         bar.addWidget(self.file_title)
@@ -1304,8 +1308,7 @@ class CodeLensWindow(QMainWindow):
         self._temporary_confidence_scores = dict(scores)
         self._temporary_score_mode = mode
         self.chunk_table.setColumnCount(9)
-        labels = ["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源", "相似度",
-                  "可信度（AI 70% + 向量 30%）" if mode == "ai_weighted" else "可信度（向量相似度）"]
+        labels = ["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源", "相似度", "可信度"]
         self.chunk_table.setHorizontalHeaderLabels(labels)
 
     def _clear_temporary_confidence(self) -> None:
@@ -1467,6 +1470,7 @@ class CodeLensWindow(QMainWindow):
         self.project_label.setText(self.project_display_name)
         self.file_tree.clear()
         root_item = QTreeWidgetItem([self.project_display_name])
+        root_item.setIcon(0, icon("folder", "#64748B", 16))
         root_item.setData(0, Qt.ItemDataRole.UserRole, str(root))
         self.file_tree.addTopLevelItem(root_item)
         self._add_children(root_item, root)
@@ -1483,11 +1487,13 @@ class CodeLensWindow(QMainWindow):
                 continue
             if entry.is_dir():
                 child = QTreeWidgetItem([entry.name])
+                child.setIcon(0, icon("folder", "#64748B", 16))
                 child.setData(0, Qt.ItemDataRole.UserRole, str(entry))
                 parent_item.addChild(child)
                 self._add_children(child, entry)
             elif entry.suffix.lower() in SUPPORTED_SUFFIXES:
                 child = QTreeWidgetItem([entry.name])
+                child.setIcon(0, file_icon(entry.name, 16))
                 child.setData(0, Qt.ItemDataRole.UserRole, str(entry))
                 parent_item.addChild(child)
 
@@ -1506,6 +1512,8 @@ class CodeLensWindow(QMainWindow):
             QMessageBox.warning(self, "读取失败", str(exc))
             return
         self.file_title.setText(path.name)
+        self.file_icon_label.setPixmap(file_icon(path.name, 17).pixmap(17, 17))
+        self.file_icon_label.show()
         self.location_label.setText(self._display_path(path))
         # 切换文件时同步高亮语言，避免用上一种语言的规则渲染当前源码。
         self.highlighter.set_language(language_for_path(path))
@@ -1572,13 +1580,22 @@ class CodeLensWindow(QMainWindow):
             payload.get("score_mode", "vector_fallback"),
         )
         evidence_mode = payload.get("evidence_mode", "normal")
-        if evidence_mode == "low_confidence":
-            self.chat_panel.finish_stream(payload["answer"], None, "", None)
-            self.chat_panel.add_note(
-                f"本次 AI 分析认为候选代码与当前问题关联度较低，未展示代码引用（候选 {len(payload['rows'])} 个）。"
+        candidate_count = len(payload.get("rows", []))
+        if payload.get("ai_available"):
+            analysis_note = (
+                f"证据分析：本次分析了 {candidate_count} 个候选代码块，"
+                f"AI 筛选出 {payload.get('ai_selected_count', 0)} 个，"
+                f"最终展示 {payload.get('displayed_count', 0)} 个。"
             )
         else:
-            self.chat_panel.finish_stream(payload["answer"], level, reason, payload["average_score"])
+            analysis_note = "证据分析：AI 评分不可用，本次可信度使用向量相似度作为降级依据。"
+        if evidence_mode == "low_confidence":
+            analysis_note += " 候选代码与当前问题关联度较低，因此未显示代码引用。"
+            self.chat_panel.finish_stream(payload["answer"], None, "", None, analysis_note)
+        else:
+            self.chat_panel.finish_stream(
+                payload["answer"], level, reason, payload["average_score"], analysis_note,
+            )
         rows_by_chunk = {row["chunk_id"]: dict(row) for row in payload["rows"]}
         items = []
         for item in payload["evidence"]:
@@ -1593,10 +1610,6 @@ class CodeLensWindow(QMainWindow):
             )
         else:
             reason = payload.get("ai_fallback_reason") or "AI 证据评分不可用"
-            self.chat_panel.add_note(
-                f"{reason}，当前回答使用向量相关度排序；可信度仅表示检索相关性。",
-                tone="warning",
-            )
             self.statusBar().showMessage(
                 f"问答完成：引用 {len(payload['evidence'])} 个代码块（使用向量相关度）"
             )
