@@ -167,6 +167,7 @@ class AssistantBubble(QFrame):
     def set_notice(self, text: str, tone: str = "info") -> None:
         self.body.hide()
         self._notice_label = SystemNote(text, tone)
+        self._notice_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._layout.addWidget(self._notice_label)
         if tone in {"error", "warning"}:
             self.setProperty("noticeTone", tone)

@@ -238,7 +238,7 @@ class ChatStreamIntegrationTests(unittest.TestCase):
             self.window.chat_panel.ask_button.click()
         notice.assert_not_called()
         self.assertIn("请先导入项目文件", " ".join(label.text() for label in self.window.chat_panel.findChildren(QLabel)))
-        self.assertEqual(self.window.chat_panel.question_text(), "这个项目做什么？")
+        self.assertEqual(self.window.chat_panel.question_text(), "")
         self.assertTrue(self.window.tasks.available)
 
     def test_progress_bubble_stays_compact_and_left_aligned(self):
@@ -262,7 +262,7 @@ class ChatStreamIntegrationTests(unittest.TestCase):
         row = progress.parentWidget()
         self.assertLess(progress.geometry().left(), row.width() // 4)
 
-    def test_system_error_note_expands_and_remains_centered(self):
+    def test_system_error_note_expands_and_remains_left_aligned(self):
         self.window.chat_panel.scroll.viewport().resize(800, 600)
         self.window.chat_panel.add_note(
             "问答失败，未保存：Embedding 接口调用失败：APIConnectionError",
@@ -272,7 +272,7 @@ class ChatStreamIntegrationTests(unittest.TestCase):
         self.window.chat_panel._apply_widths()
         note = self.window.chat_panel.findChildren(SystemNote)[-1]
         self.assertEqual(note.width(), int(self.window.chat_panel.scroll.viewport().width() * 0.75))
-        self.assertTrue(note.alignment() & Qt.AlignmentFlag.AlignHCenter)
+        self.assertTrue(note.alignment() & Qt.AlignmentFlag.AlignLeft)
 
     def start_stream(self, failure=False):
         def items():

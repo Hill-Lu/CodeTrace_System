@@ -22,7 +22,8 @@ class SettingsFocusTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.settings = QSettings(self.temp.name + "/settings.ini", QSettings.Format.IniFormat)
         for key, value in {"chat/url": "https://example.invalid/v1", "chat/model": "test-model",
-                           "chat/key": "test-key", "embedding/key": "test-key"}.items():
+                           "chat/key": "test-key", "embedding/key": "test-key",
+                           "embedding/url": "https://example.invalid/v1"}.items():
             self.settings.setValue(key, value)
         self.dialog = SettingsDialog(self.settings)
         self.dialog.show()
@@ -94,12 +95,23 @@ class SettingsFocusTests(unittest.TestCase):
         self.assertEqual(self.settings.value("embedding/key", ""), "")
 
     def test_embedding_fixed_fields_are_read_only(self):
+        self.dialog._set_busy(True, "chat")
+        self.dialog._set_busy(False)
         for key in ("embedding/model", "embedding/dimensions", "embedding/batch_size"):
             field = self.dialog._fields[key]
             self.assertTrue(field.isReadOnly())
         self.assertEqual(self.dialog._fields["embedding/model"].text(), "text-embedding-v4")
         self.assertEqual(self.dialog._fields["embedding/dimensions"].text(), "1024")
         self.assertEqual(self.dialog._fields["embedding/batch_size"].text(), "10")
+
+    def test_empty_address_never_starts_connection_test(self):
+        for kind in ("chat", "embedding"):
+            self.dialog._fields[f"{kind}/url"].setText("   ")
+            self.dialog._fields["embedding/workspace_id"].setText("workspace")
+            with patch.object(self.dialog.tasks, "start") as start:
+                self.dialog.run_connection_test(kind)
+                start.assert_not_called()
+            self.assertEqual(self.dialog._collect()[f"{kind}/url"], "")
 
 
 if __name__ == "__main__":

@@ -28,14 +28,7 @@ from app.workflows import test_connection
 
 # text-embedding-v4 官方支持的向量维度。
 DIMENSION_CHOICES = (64, 128, 256, 512, 768, 1024, 1536, 2048)
-CHAT_URL_PLACEHOLDER = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-
-
-def default_embedding_url(workspace_id: str) -> str:
-    """按是否填写 WorkspaceId 给出百炼兼容接口地址。"""
-    if workspace_id:
-        return f"https://{workspace_id}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
-    return "https://dashscope.aliyuncs.com/compatible-mode/v1"
+CHAT_URL_PLACEHOLDER = "请输入 Chat API 地址"
 
 
 class SecretEdit(QWidget):
@@ -143,7 +136,7 @@ class SettingsDialog(QDialog):
         self._add_field(form, "chat/url", "Chat API 地址",
                         self.settings.value("chat/url", ""), CHAT_URL_PLACEHOLDER)
         self._add_field(form, "chat/model", "Chat 模型",
-                        self.settings.value("chat/model", ""), "例如 qwen-plus 或 gpt-4o-mini")
+                        self.settings.value("chat/model", ""), "请输入服务平台提供的 Chat 模型名称")
         self._add_secret(form, "chat/key", "Chat API 密钥", self.settings.value("chat/key", ""))
         form.addRow(self._build_test_row("chat"))
         return group
@@ -155,11 +148,8 @@ class SettingsDialog(QDialog):
         stored_url = str(self.settings.value("embedding/url", "") or "")
         self._add_field(form, "embedding/workspace_id", "百炼 WorkspaceId", workspace,
                         "没有工作空间时留空")
-        url_field = self._add_field(form, "embedding/url", "Embedding API 地址", stored_url)
-        url_field.setPlaceholderText(default_embedding_url(workspace))
-        self._fields["embedding/workspace_id"].textChanged.connect(
-            lambda text: url_field.setPlaceholderText(default_embedding_url(text.strip()))
-        )
+        self._add_field(form, "embedding/url", "Embedding API 地址", stored_url,
+                        "请输入阿里云百炼 Embedding API 地址")
         model_field = self._add_field(form, "embedding/model", "Embedding 模型",
                         "text-embedding-v4")
         model_field.setReadOnly(True)
@@ -198,6 +188,7 @@ class SettingsDialog(QDialog):
 
     def _add_secret(self, form: QFormLayout, key: str, label: str, value) -> SecretEdit:
         secret = SecretEdit(str(value or ""))
+        secret.edit.setPlaceholderText(f"请输入{label}")
         form.addRow(label, secret)
         self._secrets[key] = secret
         self._register_error_row(form, key, secret.edit)
@@ -235,16 +226,16 @@ class SettingsDialog(QDialog):
 
     def _collect(self) -> dict[str, str]:
         workspace = self._fields["embedding/workspace_id"].text().strip()
-        # 空地址必须保持为空：默认地址只作为 placeholder，不能覆盖用户主动清空的配置。
+        # 空地址就是未配置，不推导或补全请求地址。
         embedding_url = self._fields["embedding/url"].text().strip()
         return {
             "chat/url": self._fields["chat/url"].text().strip(),
             "chat/model": self._fields["chat/model"].text().strip(),
-            "chat/key": self._secrets["chat/key"].text(),
+            "chat/key": self._secrets["chat/key"].text().strip(),
             "embedding/workspace_id": workspace,
             "embedding/url": embedding_url,
             "embedding/model": "text-embedding-v4",
-            "embedding/key": self._secrets["embedding/key"].text(),
+            "embedding/key": self._secrets["embedding/key"].text().strip(),
             "embedding/dimensions": "1024",
             "embedding/batch_size": "10",
             "embedding/top_k": "8",
@@ -353,8 +344,7 @@ class SettingsDialog(QDialog):
                 return
             config = {"api_key": values["chat/key"], "base_url": values["chat/url"], "model": values["chat/model"]}
         else:
-            workspace = values["embedding/workspace_id"]
-            embedding_url = values["embedding/url"] or default_embedding_url(workspace)
+            embedding_url = values["embedding/url"]
             if not all((embedding_url, values["embedding/model"], values["embedding/key"])):
                 self._show_test_result(kind, False, "请先填写 Embedding API 地址、模型和密钥")
                 return
@@ -405,8 +395,10 @@ class SettingsDialog(QDialog):
             # 守卫阻止重复请求；完成后不主动抢走用户已移动的焦点。
             button.setEnabled(not busy or name == kind)
             button.setText("测试中…" if busy and name == kind else "测试连接")
-        for field in self._fields.values():
-            field.setReadOnly(busy)
+        for key, field in self._fields.items():
+            field.setReadOnly(busy or key in {
+                "embedding/model", "embedding/dimensions", "embedding/batch_size", "embedding/top_k"
+            })
         for secret in self._secrets.values():
             secret.edit.setReadOnly(busy)
         self.buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(not busy)

@@ -1069,11 +1069,7 @@ class CodeLensWindow(QMainWindow):
 
     def _embedding_config(self) -> dict[str, str]:
         """读取本机 Embedding 配置，不从项目文件读取密钥。"""
-        workspace = self.settings.value("embedding/workspace_id", "").strip()
         base_url = self.settings.value("embedding/url", "").strip()
-        if not base_url:
-            base_url = (f"https://{workspace}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
-                        if workspace else "https://dashscope.aliyuncs.com/compatible-mode/v1")
         return {
             "api_key": self.settings.value("embedding/key", "").strip(),
             "base_url": base_url,
@@ -1143,7 +1139,7 @@ class CodeLensWindow(QMainWindow):
             self.vector_status_label.setText("向量：未打开项目")
             return
         cfg = self._embedding_config()
-        if not cfg["api_key"]:
+        if not all(cfg[key] for key in ("api_key", "base_url", "model")):
             self.vector_status_label.setText("向量：未配置")
             return
         index = self.repository.find_ready_vector_index(self.current_version_id, cfg["model"], int(cfg["dimensions"]))
@@ -1157,11 +1153,8 @@ class CodeLensWindow(QMainWindow):
         self.statusBar().showMessage("模型与 API 配置已保存")
 
     def _has_embedding_config(self) -> bool:
-        if self._embedding_config()["api_key"]:
-            return True
-        dialog = SettingsDialog(self.settings, self)
-        dialog.setWindowTitle("请先配置 Embedding")
-        return dialog.exec() == QDialog.DialogCode.Accepted and bool(self._embedding_config()["api_key"])
+        cfg = self._embedding_config()
+        return all(cfg[key] for key in ("api_key", "base_url", "model"))
 
     def _chat_config(self) -> dict[str, str]:
         return {
@@ -1171,12 +1164,7 @@ class CodeLensWindow(QMainWindow):
         }
 
     def _has_chat_config(self) -> bool:
-        cfg = self._chat_config()
-        if all(cfg.values()):
-            return True
-        dialog = SettingsDialog(self.settings, self)
-        dialog.setWindowTitle("请先配置 Chat API")
-        return dialog.exec() == QDialog.DialogCode.Accepted and all(self._chat_config().values())
+        return all(self._chat_config().values())
 
     def start_embedding(self) -> None:
         if not self.tasks.available:
@@ -1185,7 +1173,7 @@ class CodeLensWindow(QMainWindow):
             QMessageBox.information(self, "尚未打开项目", "请先导入项目并生成 AST 代码块。")
             return
         if not self._has_embedding_config():
-            self.statusBar().showMessage("未配置 Embedding API Key")
+            self.statusBar().showMessage("Embedding 配置不完整，请在设置中填写 API 地址和密钥")
             return
         chunk_count = self.repository.count_chunks(self.current_version_id)
         if not chunk_count:
@@ -1251,6 +1239,9 @@ class CodeLensWindow(QMainWindow):
         question = self.chat_panel.question_text()
         if not question:
             return
+        self.chat_panel.add_user(question)
+        self.chat_panel.clear_question()
+        self.chat_panel.scroll_to_bottom()
         if not self.current_project_id or not self.current_version_id:
             self.chat_panel.add_assistant_notice("请先导入项目文件，再开始语义检索。", "warning")
             return
@@ -1260,9 +1251,6 @@ class CodeLensWindow(QMainWindow):
         if not self.tasks.available:
             return
         cfg, version_id = self._embedding_config(), self.current_version_id
-        self.chat_panel.add_user(question)
-        self.chat_panel.clear_question()
-        self.chat_panel.scroll_to_bottom()
         self.statusBar().showMessage("正在检索代码…")
         chat_cfg = self._chat_config()
         self.tasks.start("search", lambda token, emit: workflows.search(
@@ -1553,6 +1541,9 @@ class CodeLensWindow(QMainWindow):
         question = self.chat_panel.question_text()
         if not question:
             return
+        self.chat_panel.add_user(question)
+        self.chat_panel.clear_question()
+        self.chat_panel.scroll_to_bottom()
         if not self.current_project_id or not self.current_version_id:
             self.chat_panel.add_assistant_notice("请先导入项目文件，再开始问答。", "warning")
             return
@@ -1564,9 +1555,6 @@ class CodeLensWindow(QMainWindow):
             return
         embedding_config, chat_config = self._embedding_config(), self._chat_config()
         version_id = self.current_version_id
-        self.chat_panel.add_user(question)
-        self.chat_panel.clear_question()
-        self.chat_panel.scroll_to_bottom()
         self.statusBar().showMessage("正在检索代码并生成带引用的回答…")
         self.tasks.start("answer", lambda token, emit: workflows.answer(
             self.embedding_service, self.vector_service, self.repository, self.chat_service,
