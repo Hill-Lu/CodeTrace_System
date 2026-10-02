@@ -1,7 +1,7 @@
 """可随时重开的新手指南；说明与实际操作入口共用主窗口已有流程。"""
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, QTimer, Signal
+from PySide6.QtCore import QSize, QTimer, Signal, Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel,
                               QListWidget, QPushButton, QTextBrowser, QVBoxLayout, QWidget)
 
@@ -129,6 +129,8 @@ class QuickStartDialog(QDialog):
 
     def __init__(self, settings, state_provider, parent=None):
         super().__init__(parent)
+        self._completed = False
+        self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
         self.settings = settings
         self.state_provider = state_provider
         self.setWindowTitle("新手指南 · 代码语义检索工作台")
@@ -189,10 +191,7 @@ class QuickStartDialog(QDialog):
         self.previous.clicked.connect(lambda: self.navigation.setCurrentRow(self.navigation.currentRow() - 1))
         self.next = QPushButton("下一步")
         self.next.clicked.connect(self._next)
-        close = QPushButton("关闭指南")
-        close.setObjectName("ghostButton")
-        close.clicked.connect(self.reject)
-        for button in (self.previous, self.next, close):
+        for button in (self.previous, self.next):
             button.setAutoDefault(False)
             footer.addWidget(button)
         root.addLayout(footer)
@@ -217,7 +216,7 @@ class QuickStartDialog(QDialog):
         self.body.verticalScrollBar().setValue(0)
         self.progress.setText(f"阅读进度 {index + 1} / {len(PAGES)}")
         self.previous.setEnabled(index > 0)
-        self.next.setText("开始使用" if index == len(PAGES) - 1 else "下一步")
+        self.next.setText("完成指南" if index == len(PAGES) - 1 else "下一步")
         self.examples.setVisible(index == 4)
         while self.actions.count():
             item = self.actions.takeAt(0)
@@ -265,15 +264,26 @@ class QuickStartDialog(QDialog):
             self.refresh_state()
             return
         question = self.examples.currentText() if action == "question" else ""
-        self.close()
         self.action_requested.emit(action, question)
 
     def _next(self):
         index = self.navigation.currentRow()
         if index == len(PAGES) - 1:
+            self._completed = True
             self.accept()
         else:
             self.navigation.setCurrentRow(index + 1)
+
+    def reject(self) -> None:
+        """指南只能通过最后一页的“完成指南”结束。"""
+        if self._completed:
+            super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if self._completed:
+            event.accept()
+        else:
+            event.ignore()
 
     def _save_preference(self, checked):
         self.settings.setValue("guide/show_on_start", checked)

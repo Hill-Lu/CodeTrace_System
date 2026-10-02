@@ -65,6 +65,15 @@ SUPPORTED_SUFFIXES = {
 }
 
 
+class CompactFileTree(QTreeWidget):
+    """紧凑的项目树，保留文件夹箭头和按扩展名着色的文件图标。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setIndentation(12)
+        self.setIconSize(QSize(16, 16))
+        self.setUniformRowHeights(True)
+
 def section_heading(text: str, icon_name: str) -> QWidget:
     """带小图标的区块标题，用于各面板顶部。"""
     holder = QWidget()
@@ -495,7 +504,7 @@ class CodeLensWindow(QMainWindow):
         open_button.setMenu(self._project_menu())
         heading.addWidget(open_button)
         layout.addLayout(heading)
-        self.file_tree = QTreeWidget()
+        self.file_tree = CompactFileTree()
         self.file_tree.setHeaderLabels(["文件与目录"])
         self.file_tree.itemClicked.connect(self.on_file_selected)
         layout.addWidget(self.file_tree, 1)
@@ -868,7 +877,7 @@ class CodeLensWindow(QMainWindow):
         self.current_project_id = version.project_id
         self.load_project(version.root, version.project_name)
         self.populate_chunks(version.version_id)
-        self.project_label.setText(f"{version.project_name} · v{version.version_number}")
+        self.header.set_project(f"{version.project_name} · v{version.version_number}")
         self._populate_version_selector(version.project_id, version.version_id)
         self._start_new_conversation()
         self.refresh_vector_status()
@@ -963,7 +972,7 @@ class CodeLensWindow(QMainWindow):
         root = Path(version["workspace_path"])
         self.load_project(root, str(version["project_name"]))
         self.populate_chunks(self.current_version_id)
-        self.project_label.setText(f"{version['project_name']} · v{version['version_number']}")
+        self.header.set_project(f"{version['project_name']} · v{version['version_number']}")
         self._start_new_conversation()
         self.refresh_vector_status()
         self.statusBar().showMessage(f"已切换到 v{version['version_number']}")
@@ -1240,13 +1249,20 @@ class CodeLensWindow(QMainWindow):
         if not self.tasks.available:
             return
         question = self.chat_panel.question_text()
-        if not question or not self.current_version_id or not self._has_embedding_config():
+        if not question:
+            return
+        if not self.current_project_id or not self.current_version_id:
+            self.chat_panel.add_assistant_notice("请先导入项目文件，再开始语义检索。", "warning")
+            return
+        if not self._has_embedding_config():
+            self.chat_panel.add_assistant_notice("当前还没有完成 Embedding 配置，请先在设置中填写模型信息。", "warning")
             return
         if not self.tasks.available:
             return
         cfg, version_id = self._embedding_config(), self.current_version_id
         self.chat_panel.add_user(question)
         self.chat_panel.clear_question()
+        self.chat_panel.scroll_to_bottom()
         self.statusBar().showMessage("正在检索代码…")
         chat_cfg = self._chat_config()
         self.tasks.start("search", lambda token, emit: workflows.search(
@@ -1270,14 +1286,17 @@ class CodeLensWindow(QMainWindow):
             )
         else:
             self.chat_panel.add_note("没有检索到相关代码块，可以换一种问法再试。")
+        self.chat_panel.scroll_to_bottom()
         self.statusBar().showMessage(f"语义检索完成：返回 {len(rows)} 个结果")
 
     def _search_failed(self, message):
         self.chat_panel.add_note(f"检索失败：{message}", tone="error")
+        self.chat_panel.scroll_to_bottom()
         self.statusBar().showMessage("语义检索失败")
 
     def _search_cancelled(self, message):
         self.chat_panel.add_note("检索已停止")
+        self.chat_panel.scroll_to_bottom()
         self.statusBar().showMessage("检索已停止")
 
     def _evidence_items(self, rows, scores: dict[str, float], confidence: dict[str, float] | None = None,
@@ -1467,7 +1486,7 @@ class CodeLensWindow(QMainWindow):
     def load_project(self, root: Path, display_name: str | None = None) -> None:
         self.project_root = root
         self.project_display_name = display_name or root.name or str(root)
-        self.project_label.setText(self.project_display_name)
+        self.header.set_project(self.project_display_name)
         self.file_tree.clear()
         root_item = QTreeWidgetItem([self.project_display_name])
         root_item.setIcon(0, icon("folder", "#64748B", 16))
@@ -1535,14 +1554,19 @@ class CodeLensWindow(QMainWindow):
         if not question:
             return
         if not self.current_project_id or not self.current_version_id:
-            NoticeDialog("请先导入项目文件", self).exec()
+            self.chat_panel.add_assistant_notice("请先导入项目文件，再开始问答。", "warning")
             return
-        if not self._has_embedding_config() or not self._has_chat_config() or not self.tasks.available:
+        if not self._has_embedding_config():
+            self.chat_panel.add_assistant_notice("当前还没有完成 Embedding 配置，请先在设置中填写模型信息。", "warning")
+            return
+        if not self._has_chat_config():
+            self.chat_panel.add_assistant_notice("当前还没有完成 Chat 模型配置，请先在设置中填写 API 信息。", "warning")
             return
         embedding_config, chat_config = self._embedding_config(), self._chat_config()
         version_id = self.current_version_id
         self.chat_panel.add_user(question)
         self.chat_panel.clear_question()
+        self.chat_panel.scroll_to_bottom()
         self.statusBar().showMessage("正在检索代码并生成带引用的回答…")
         self.tasks.start("answer", lambda token, emit: workflows.answer(
             self.embedding_service, self.vector_service, self.repository, self.chat_service,
@@ -1554,6 +1578,7 @@ class CodeLensWindow(QMainWindow):
 
     def _answer_cancelled(self, message):
         self.chat_panel.stop_stream()
+        self.chat_panel.scroll_to_bottom()
         self.statusBar().showMessage("回答已停止，未保存")
 
     def _answer_finished(self, payload: dict) -> None:
@@ -1572,6 +1597,7 @@ class CodeLensWindow(QMainWindow):
             )
         except Exception as exc:
             self.chat_panel.fail_stream(f"回答已生成，但保存失败（{type(exc).__name__}），请重新提问")
+            self.chat_panel.scroll_to_bottom()
             self.statusBar().showMessage("回答保存失败，未写入问答记录")
             return
         self.current_conversation_id = conversation_id
@@ -1603,6 +1629,7 @@ class CodeLensWindow(QMainWindow):
             entry["absolute_path"] = rows_by_chunk.get(item["chunk_id"], {}).get("absolute_path", "")
             items.append(entry)
         self.chat_panel.add_evidence(items)
+        self.chat_panel.scroll_to_bottom()
         if payload.get("ai_available"):
             self.statusBar().showMessage(
                 f"问答完成：AST 候选 8，AI 筛选 {payload.get('ai_selected_count', 0)}，"
@@ -1616,6 +1643,7 @@ class CodeLensWindow(QMainWindow):
 
     def _answer_failed(self, message: str) -> None:
         self.chat_panel.fail_stream(message)
+        self.chat_panel.scroll_to_bottom()
         self.statusBar().showMessage("回答未完成，未保存；可重新提问")
 
     def _start_new_conversation(self) -> None:

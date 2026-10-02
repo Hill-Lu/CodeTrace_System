@@ -75,7 +75,7 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }
 /* ---------- 树、编辑器与表格 ---------- */
 QTreeWidget, QPlainTextEdit { background: @editor; border: 1px solid @border; border-radius: 10px; }
 QTreeWidget { padding: 6px; outline: none; }
-QTreeWidget::item { padding: 4px 3px; border-radius: 6px; }
+QTreeWidget::item { padding: 3px 1px; border-radius: 6px; }
 QTreeWidget::item:hover { background: @hover; }
 QTreeWidget::item:selected { background: @selection; color: @text_selected; }
 QPlainTextEdit { padding: 10px; selection-background-color: @selection; }
@@ -94,6 +94,8 @@ QLineEdit:focus { border-color: @accent; }
 #chatBubbleAssistant { background: @surface; border: 1px solid @border; border-radius: 12px; }
 #systemReplyIcon { background: @raised; border: 1px solid @border; border-radius: 14px; }
 #chatBubbleAssistantText { background: transparent; color: @text; }
+#chatBubbleAssistant[noticeTone="warning"] { border-color: @warning; }
+#chatBubbleAssistant[noticeTone="error"] { border-color: @error; }
 #chatWelcomeCard { background: @surface; border: 1px solid @border; border-radius: 12px; }
 #chatWelcomeIcon { background: @hover; border: 1px solid @border; border-radius: 20px; padding: 7px; }
 #chatWelcomeTitle { color: @text; font-size: 16px; font-weight: 700; }
@@ -123,10 +125,12 @@ QDialog { background: @canvas; }
 #noticeIcon { background: @accent; color: @on_accent; border-radius: 21px; font-size: 22px; font-weight: 700; }
 #noticeClose { background: transparent; color: @muted; border: none; border-radius: 7px; padding: 0; font-size: 20px; font-weight: 400; }
 #noticeClose:hover { background: @hover; color: @text; }
-QGroupBox { background: @surface; border: 1px solid @border; border-radius: 12px; margin-top: 14px; padding: 14px 12px 10px 12px; }
-QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 14px; padding: 0 6px; color: @text; font-weight: 600; background: transparent; }
+QGroupBox { background: @surface; border: 1px solid @border; border-radius: 12px; margin-top: 12px; padding: 12px 12px 9px 12px; }
+QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 14px; padding: 0 7px; color: @text; font-weight: 600; background: @surface; }
 QGroupBox QLabel { background: transparent; }
 #fieldError { color: @error; }
+#lockedField { background: @raised; color: @muted; border-color: @border; }
+#lockedField:focus { border-color: @border; }
 
 /* ---------- 任务进度面板 ---------- */
 #progressPanel { background: @surface; background-color: @surface; border: 1px solid @border; border-radius: 12px; }

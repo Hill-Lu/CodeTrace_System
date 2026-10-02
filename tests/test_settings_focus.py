@@ -77,6 +77,30 @@ class SettingsFocusTests(unittest.TestCase):
                 self.assertTrue(field.hasFocus())
                 self.assertTrue(self.dialog.embedding_test_button.isEnabled())
 
+    def test_cleared_values_are_saved_as_empty(self):
+        self.dialog._fields["chat/url"].clear()
+        self.dialog._fields["chat/model"].clear()
+        self.dialog._secrets["chat/key"].edit.clear()
+        self.dialog._fields["embedding/workspace_id"].clear()
+        self.dialog._fields["embedding/url"].clear()
+        self.dialog._secrets["embedding/key"].edit.clear()
+        self.dialog.save()
+        self.settings.sync()
+        self.assertEqual(self.settings.value("chat/url", ""), "")
+        self.assertEqual(self.settings.value("chat/model", ""), "")
+        self.assertEqual(self.settings.value("chat/key", ""), "")
+        self.assertEqual(self.settings.value("embedding/workspace_id", ""), "")
+        self.assertEqual(self.settings.value("embedding/url", ""), "")
+        self.assertEqual(self.settings.value("embedding/key", ""), "")
+
+    def test_embedding_fixed_fields_are_read_only(self):
+        for key in ("embedding/model", "embedding/dimensions", "embedding/batch_size"):
+            field = self.dialog._fields[key]
+            self.assertTrue(field.isReadOnly())
+        self.assertEqual(self.dialog._fields["embedding/model"].text(), "text-embedding-v4")
+        self.assertEqual(self.dialog._fields["embedding/dimensions"].text(), "1024")
+        self.assertEqual(self.dialog._fields["embedding/batch_size"].text(), "10")
+
 
 if __name__ == "__main__":
     unittest.main()

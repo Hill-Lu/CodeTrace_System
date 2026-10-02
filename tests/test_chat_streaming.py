@@ -236,8 +236,8 @@ class ChatStreamIntegrationTests(unittest.TestCase):
         self.window.chat_panel.input.setPlainText("这个项目做什么？")
         with patch("main.NoticeDialog") as notice:
             self.window.chat_panel.ask_button.click()
-        notice.assert_called_once_with("请先导入项目文件", self.window)
-        notice.return_value.exec.assert_called_once_with()
+        notice.assert_not_called()
+        self.assertIn("请先导入项目文件", " ".join(label.text() for label in self.window.chat_panel.findChildren(QLabel)))
         self.assertEqual(self.window.chat_panel.question_text(), "这个项目做什么？")
         self.assertTrue(self.window.tasks.available)
 

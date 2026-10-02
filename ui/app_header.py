@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QWidget,
 )
 
@@ -47,11 +48,30 @@ class AppHeader(QWidget):
         layout.addWidget(segment)
 
         self.project_label = QLabel("未打开项目 · v—")
+        self._project_text = "未打开项目 · v—"
         self.project_label.setObjectName("projectBadge")
+        self.project_label.setMinimumWidth(120)
+        self.project_label.setMaximumWidth(300)
+        self.project_label.setFixedHeight(30)
+        self.project_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.project_label.setToolTip("未打开项目 · v—")
         layout.addWidget(self.project_label)
 
     def set_project(self, text: str) -> None:
-        self.project_label.setText(text or "未打开项目 · v—")
+        value = text or "未打开项目 · v—"
+        self._project_text = value
+        self._refresh_project_label()
+        self.project_label.setToolTip(value)
+
+    def _refresh_project_label(self) -> None:
+        self.project_label.setText(self.project_label.fontMetrics().elidedText(
+            self._project_text, Qt.TextElideMode.ElideMiddle,
+            max(80, self.project_label.width() - 24),
+        ))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        super().resizeEvent(event)
+        self._refresh_project_label()
 
     def refresh_theme(self):
         self.update()

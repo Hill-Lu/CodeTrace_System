@@ -164,6 +164,15 @@ class AssistantBubble(QFrame):
         note.setWordWrap(True)
         self._layout.addWidget(note)
 
+    def set_notice(self, text: str, tone: str = "info") -> None:
+        self.body.hide()
+        self._notice_label = SystemNote(text, tone)
+        self._layout.addWidget(self._notice_label)
+        if tone in {"error", "warning"}:
+            self.setProperty("noticeTone", tone)
+            self.style().unpolish(self)
+            self.style().polish(self)
+
 
 class ProgressBubble(QFrame):
     """生成中的占位气泡，带圆形加载动画。"""
@@ -375,6 +384,9 @@ class ChatPanel(QWidget):
         self._sized_widgets: list[QWidget] = []
         self._busy_row: QWidget | None = None
         self._welcome: WelcomeCard | None = None
+        self._follow_latest = True
+        self._scroll_request_pending = False
+        self._setting_scroll = False
         self._stream_bubble: AssistantBubble | None = None
         self._stream_label: QLabel | None = None
         self._stream_parts: list[str] = []
@@ -414,6 +426,8 @@ class ChatPanel(QWidget):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.verticalScrollBar().rangeChanged.connect(self._on_scroll_range_changed)
+        self.scroll.verticalScrollBar().valueChanged.connect(self._on_scroll_value_changed)
         self.feed = QWidget()
         self.feed.setObjectName("chatFeed")
         self.feed_layout = QVBoxLayout(self.feed)
@@ -573,7 +587,13 @@ class ChatPanel(QWidget):
         self._clear_feed()
 
     def add_note(self, text: str, tone: str = "muted") -> None:
-        self._add_row(SystemNote(text, tone), None)
+        self.add_assistant_notice(text, tone)
+
+    def add_assistant_notice(self, text: str, tone: str = "info") -> None:
+        """在 AI 消息流中显示提示，避免问答区出现孤立警报文字。"""
+        bubble = AssistantBubble("")
+        bubble.set_notice(text, tone)
+        self._add_row(bubble, False)
 
     def add_user(self, text: str) -> None:
         self._add_row(UserBubble(text), True)
@@ -672,6 +692,8 @@ class ChatPanel(QWidget):
 
     def _clear_feed(self) -> None:
         self._reset_stream()
+        self._follow_latest = False
+        self._scroll_request_pending = False
         for row in self._rows:
             row.setParent(None)
             row.deleteLater()
@@ -703,6 +725,9 @@ class ChatPanel(QWidget):
             elif isinstance(widget, AssistantBubble):
                 # 回答气泡保持宽展示，避免 Markdown 内容被压成窄列。
                 widget.setFixedWidth(assistant_width)
+                notice = getattr(widget, "_notice_label", None)
+                if notice is not None:
+                    notice.setFixedWidth(max(120, int(available * 0.75)))
                 # The layout may apply the new bubble width on the next Qt
                 # pass. Recalculate once more after geometry propagation so
                 # narrow panels do not retain a stale, oversized body height.
@@ -714,8 +739,42 @@ class ChatPanel(QWidget):
                 widget.setMaximumWidth(assistant_width)
 
     def _scroll_to_bottom(self) -> None:
+        self._request_scroll()
+
+    def _request_scroll(self) -> None:
+        if not self._follow_latest or self._scroll_request_pending:
+            return
+        self._scroll_request_pending = True
+        QTimer.singleShot(0, self._apply_pending_scroll)
+
+    def _apply_pending_scroll(self) -> None:
+        self._scroll_request_pending = False
+        if not self._follow_latest:
+            return
+        try:
+            bar = self.scroll.verticalScrollBar()
+            self._setting_scroll = True
+            bar.setValue(bar.maximum())
+        except RuntimeError:
+            # 测试或窗口关闭时，Qt 可能已经释放滚动区但仍有一个排队事件。
+            return
+        finally:
+            self._setting_scroll = False
+
+    def _on_scroll_range_changed(self, _minimum: int, _maximum: int) -> None:
+        self._request_scroll()
+
+    def _on_scroll_value_changed(self, value: int) -> None:
+        if self._setting_scroll:
+            return
         bar = self.scroll.verticalScrollBar()
-        QTimer.singleShot(0, lambda: bar.setValue(bar.maximum()))
+        if value < bar.maximum() - 4:
+            self._follow_latest = False
+
+    def scroll_to_bottom(self) -> None:
+        """将对话视图滚动到当前消息流末尾。"""
+        self._follow_latest = True
+        self._scroll_to_bottom()
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         super().resizeEvent(event)

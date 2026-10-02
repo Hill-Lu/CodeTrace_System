@@ -94,8 +94,8 @@ class SettingsDialog(QDialog):
         self.setMinimumWidth(620)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(8)
 
         intro = QLabel("配置 Embedding 与 Chat 模型后，可进行代码检索和带引用的问答。")
         intro.setObjectName("mutedLabel")
@@ -160,15 +160,20 @@ class SettingsDialog(QDialog):
         self._fields["embedding/workspace_id"].textChanged.connect(
             lambda text: url_field.setPlaceholderText(default_embedding_url(text.strip()))
         )
-        self._add_field(form, "embedding/model", "Embedding 模型",
-                        self.settings.value("embedding/model", "text-embedding-v4"))
+        model_field = self._add_field(form, "embedding/model", "Embedding 模型",
+                        "text-embedding-v4")
+        model_field.setReadOnly(True)
+        model_field.setObjectName("lockedField")
         self._add_secret(form, "embedding/key", "Embedding API 密钥",
                          self.settings.value("embedding/key", ""))
-        self._add_field(form, "embedding/dimensions", "向量维度",
-                        self.settings.value("embedding/dimensions", "1024"),
-                        "text-embedding-v4 支持 64 到 2048")
-        self._add_field(form, "embedding/batch_size", "批大小",
-                        self.settings.value("embedding/batch_size", "10"), "接口单批最多 10 个文本")
+        dimensions_field = self._add_field(form, "embedding/dimensions", "向量维度",
+                        "1024", "text-embedding-v4 支持 64 到 2048")
+        dimensions_field.setReadOnly(True)
+        dimensions_field.setObjectName("lockedField")
+        batch_field = self._add_field(form, "embedding/batch_size", "批大小",
+                        "10", "接口单批最多 10 个文本")
+        batch_field.setReadOnly(True)
+        batch_field.setObjectName("lockedField")
         top_k = self._add_field(form, "embedding/top_k", "AST 候选数（固定）", "8", "每次固定发送 8 个候选给 AI")
         top_k.setReadOnly(True)
         form.addRow(self._build_test_row("embedding"))
@@ -177,8 +182,9 @@ class SettingsDialog(QDialog):
     def _new_form(self, group: QGroupBox) -> QFormLayout:
         form = QFormLayout(group)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-        form.setContentsMargins(14, 18, 14, 12)
-        form.setSpacing(8)
+        form.setContentsMargins(14, 16, 14, 10)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(7)
         return form
 
     def _add_field(self, form: QFormLayout, key: str, label: str, value, placeholder: str = "") -> QLineEdit:
@@ -229,17 +235,18 @@ class SettingsDialog(QDialog):
 
     def _collect(self) -> dict[str, str]:
         workspace = self._fields["embedding/workspace_id"].text().strip()
-        embedding_url = self._fields["embedding/url"].text().strip() or default_embedding_url(workspace)
+        # 空地址必须保持为空：默认地址只作为 placeholder，不能覆盖用户主动清空的配置。
+        embedding_url = self._fields["embedding/url"].text().strip()
         return {
             "chat/url": self._fields["chat/url"].text().strip(),
             "chat/model": self._fields["chat/model"].text().strip(),
             "chat/key": self._secrets["chat/key"].text(),
             "embedding/workspace_id": workspace,
             "embedding/url": embedding_url,
-            "embedding/model": self._fields["embedding/model"].text().strip() or "text-embedding-v4",
+            "embedding/model": "text-embedding-v4",
             "embedding/key": self._secrets["embedding/key"].text(),
-            "embedding/dimensions": self._fields["embedding/dimensions"].text().strip() or "1024",
-            "embedding/batch_size": self._fields["embedding/batch_size"].text().strip() or "10",
+            "embedding/dimensions": "1024",
+            "embedding/batch_size": "10",
             "embedding/top_k": "8",
             "embedding/wizard_seen": "true",
         }
@@ -346,12 +353,14 @@ class SettingsDialog(QDialog):
                 return
             config = {"api_key": values["chat/key"], "base_url": values["chat/url"], "model": values["chat/model"]}
         else:
-            if not all((values["embedding/url"], values["embedding/model"], values["embedding/key"])):
+            workspace = values["embedding/workspace_id"]
+            embedding_url = values["embedding/url"] or default_embedding_url(workspace)
+            if not all((embedding_url, values["embedding/model"], values["embedding/key"])):
                 self._show_test_result(kind, False, "请先填写 Embedding API 地址、模型和密钥")
                 return
             config = {
                 "api_key": values["embedding/key"],
-                "base_url": values["embedding/url"],
+                "base_url": embedding_url,
                 "model": values["embedding/model"],
                 "dimensions": values["embedding/dimensions"],
             }
