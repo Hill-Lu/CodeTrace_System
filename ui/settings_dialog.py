@@ -161,8 +161,10 @@ class SettingsDialog(QDialog):
                         "10", "接口单批最多 10 个文本")
         batch_field.setReadOnly(True)
         batch_field.setObjectName("lockedField")
-        top_k = self._add_field(form, "embedding/top_k", "AST 候选数（固定）", "8", "每次固定发送 8 个候选给 AI")
-        top_k.setReadOnly(True)
+        hint = QLabel("问答会自动按项目规模检索，并分批评估代码证据；无需配置模型上下文长度。")
+        hint.setWordWrap(True)
+        hint.setObjectName("mutedLabel")
+        form.addRow(hint)
         form.addRow(self._build_test_row("embedding"))
         return group
 
@@ -233,7 +235,6 @@ class SettingsDialog(QDialog):
             "embedding/key": self._secrets["embedding/key"].text().strip(),
             "embedding/dimensions": "1024",
             "embedding/batch_size": "10",
-            "embedding/top_k": "8",
             "embedding/wizard_seen": "true",
         }
 
@@ -392,7 +393,7 @@ class SettingsDialog(QDialog):
             button.setText("测试中…" if busy and name == kind else "测试连接")
         for key, field in self._fields.items():
             field.setReadOnly(busy or key in {
-                "embedding/model", "embedding/dimensions", "embedding/batch_size", "embedding/top_k"
+                "embedding/model", "embedding/dimensions", "embedding/batch_size"
             })
         for secret in self._secrets.values():
             secret.edit.setReadOnly(busy)

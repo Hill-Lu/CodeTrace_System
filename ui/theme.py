@@ -105,6 +105,11 @@ QLineEdit:focus { border-color: @accent; }
 #chatSystemNote { background: transparent; color: @muted; }
 #chatSystemNoteError { background: transparent; color: @error; }
 #chatAnalysisNote { background: @raised; color: @muted; border-radius: 7px; padding: 6px 8px; }
+#reliabilityCard { background: @raised; border: 1px solid @hover; border-radius: 12px; }
+#coverageItem { background: @surface; border: 1px solid @hover; border-radius: 8px; }
+#coverageSummary { color: @muted; padding: 3px 0; }
+#reliabilityBar { border: none; background: @hover; border-radius: 2px; }
+#reliabilityBar::chunk { background: @accent; border-radius: 2px; }
 #evidenceCard { background: @raised; border: 1px solid @hover; border-radius: 10px; }
 #evidenceCard:hover { background: @hover; border-color: @scroll; }
 #evidenceCard:focus { border-color: @accent; }

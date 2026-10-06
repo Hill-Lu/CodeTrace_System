@@ -262,6 +262,12 @@ class ChatStreamIntegrationTests(unittest.TestCase):
         row = progress.parentWidget()
         self.assertLess(progress.geometry().left(), row.width() // 4)
 
+    def test_verification_stage_updates_stream_label_to_evidence(self):
+        self.window.chat_panel.append_stream("回答正文")
+        self.app.processEvents()
+        self.window.chat_panel.update_stage("⑥ 核验覆盖度")
+        self.assertEqual(self.window.chat_panel._stream_label.text(), "正在生成证据…")
+
     def test_system_error_note_expands_and_remains_left_aligned(self):
         self.window.chat_panel.scroll.viewport().resize(800, 600)
         self.window.chat_panel.add_note(
@@ -307,6 +313,27 @@ class ChatStreamIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self.window.chat_panel.findChildren(EvidenceCard)), 1)
         self.assertIn("问答完成", self.window.statusBar().currentMessage())
         self.assertTrue(self.window.chat_panel.ask_button.isEnabled())
+
+    def test_daily_chat_without_evidence_is_saved_and_shows_low_relevance(self):
+        from app.evidence_service import fallback_query_plan
+        self.window.chat_service, _, _ = make_service([chunk("你好！有什么可以帮你？", "stop")])
+        self.window.chat_panel.input.setPlainText("你好")
+        with patch("app.workflows.EvidenceAssessmentService.plan", AsyncMock(return_value=fallback_query_plan("你好"))), \
+             patch("app.workflows.RetrievalService.retrieve", AsyncMock(return_value={
+                 "rows": [], "scores": {}, "stats": {"total_chunks": 1}})):
+            self.window.ask_question()
+            self.wait_until(lambda: not self.window._answer_busy)
+        self.assertEqual(self.counts(), (2, 0, 1))
+        bubbles = self.window.chat_panel.findChildren(AssistantBubble)
+        self.assertEqual(len(bubbles), 1)
+        self.assertEqual(bubbles[0].body.toPlainText(), "你好！有什么可以帮你？")
+        labels = " ".join(label.text() for label in bubbles[0].findChildren(QLabel))
+        self.assertIn("代码证据相关性：低", labels)
+        self.assertNotIn("待核验", labels)
+        self.assertNotIn("0.0000", labels)
+        self.assertNotIn("问答失败", labels)
+        self.assertEqual(len(self.window.chat_panel.findChildren(EvidenceCard)), 0)
+        self.assertIn("对话已完成并保存", self.window.statusBar().currentMessage())
 
     def test_disconnect_keeps_partial_visible_but_saves_nothing(self):
         self.start_stream(failure=True)

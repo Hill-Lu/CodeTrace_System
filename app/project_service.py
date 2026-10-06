@@ -14,10 +14,11 @@ from .database import Repository
 from .file_service import FileService
 from .models import ProjectVersion
 from .parser_service import ParserService
+from .relation_service import extract_symbol_relations
 
 MAX_ZIP_FILES = 10000
 MAX_ZIP_BYTES = 512 * 1024 * 1024
-PARSER_VERSION = "ast-v4"
+PARSER_VERSION = "ast-v6-conservative-relations"
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -98,6 +99,12 @@ class ProjectService:
                 if self.progress: self.progress(f"解析代码，已生成 {len(chunks)} 个代码块", index, len(files))
             if self.progress: self.progress("保存代码块", len(files), len(files))
             self.repository.save_records(version, files, chunks)
+            # 关系属于检索增强数据；抽取异常不影响已经提交的 AST 文件版本。
+            try:
+                self.repository.save_symbol_relations(
+                    version.version_id, extract_symbol_relations(version.version_id, files, chunks))
+            except Exception:
+                pass
             version.status, version.file_count, version.chunk_count = "ready", len(files), len(chunks)
             version.skipped_count, version.failed_count = skipped, failed
             return version

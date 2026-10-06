@@ -6,11 +6,13 @@ from app.models import EMBEDDING_TEXT_VERSION, EmbeddingResult
 from app.embedding_service import embedding_cache_key, embedding_input_hash, pack_vector, unpack_vector
 
 from .chat_service import build_evidence_context
+from .assessment_service import EvidenceAssessmentService, is_context_overflow
+from .evidence_service import calculate_reliability, fallback_query_plan, make_excerpt, serializable_plan
+from .retrieval_service import RetrievalService
 from .project_service import ProjectService
 
 logger = logging.getLogger(__name__)
 
-AST_CANDIDATE_COUNT = 8
 AI_WEIGHT = 0.7
 VECTOR_WEIGHT = 0.3
 DISPLAY_THRESHOLD = 0.6
@@ -67,81 +69,160 @@ def import_project(service, source_type, path, token, emit):
 
 
 async def search(embedding, vectors, repository, version_id, question, config, token,
-                 chat=None, chat_config=None):
-    token.check()
-    dimensions = int(config["dimensions"])
-    query = await embedding.aembed_query(question, config["api_key"], config["base_url"], config["model"], dimensions)
-    token.check()
-    # 候选数固定为 8，避免设置项、AST 表格和 AI 输入之间出现数量漂移。
-    results = vectors.search(version_id, query, AST_CANDIDATE_COUNT, config["model"], dimensions)
-    token.check()
-    rows = repository.list_chunks_by_ids(version_id, [item.chunk_id for item in results])
-    vector_scores = {item.chunk_id: _normalized_vector_score(item.score) for item in results}
-    analyses, confidence_scores, ai_available, fallback_reason = await _score_candidates(
-        chat, question, rows, vector_scores, chat_config,
-    ) if rows else ({}, {}, False, "没有检索到候选代码块")
+                 chat=None, chat_config=None, mode="standard"):
+    result = await RetrievalService(repository, vectors, embedding).retrieve(
+        version_id, question, mode, config, token=token)
+    rows, vector_scores = result["rows"], result["scores"]
+    analyses, ai_available, fallback_reason, assessment_stats = {}, False, "", {}
+    if rows and chat and chat_config and all(chat_config.get(key) for key in ("api_key", "base_url", "model")):
+        assessor = EvidenceAssessmentService(chat, repository if hasattr(repository, "get_runtime_profile") else None)
+        try:
+            analyses, assessment_stats = await assessor.assess_batches(
+                question, fallback_query_plan(question), rows, chat_config, token)
+            ai_available = bool(analyses)
+        except Exception as exc:
+            logger.warning("search assessment unavailable: %s", type(exc).__name__)
+    if not ai_available:
+        fallback_reason = "证据评估不可用，仅显示向量相关性"
     return {"question": question, "rows": rows, "scores": vector_scores,
-            "confidence_scores": confidence_scores,
-            "raw_scores": {item.chunk_id: float(item.score) for item in results},
-            "ast_candidate_count": AST_CANDIDATE_COUNT, "analyses": analyses,
-            "ai_available": ai_available,
-            "score_mode": "ai_weighted" if ai_available else "vector_fallback",
-            "ai_fallback_reason": fallback_reason}
+            "confidence_scores": {key: item["evidence_score"] for key, item in analyses.items()},
+            "ast_candidate_count": len(rows), "analyses": analyses,
+            "ai_available": ai_available, "score_mode": "full" if ai_available else "vector_fallback",
+            "assessment_stats": assessment_stats,
+            "ai_fallback_reason": fallback_reason, "retrieval_stats": result["stats"],
+            "sources": result["sources"]}
 
 
-async def answer(embedding, vectors, repository, chat, version_id, question, embedding_config, chat_config, token, emit):
-    payload = await search(embedding, vectors, repository, version_id, question, embedding_config, token,
-                           chat, chat_config)
-    if not payload["rows"]:
-        raise RuntimeError("没有检索到可用于回答的代码块")
-    # 第一阶段：让 AI 阅读全部 8 个候选块并给出独立评分。分析失败时保留候选，
-    # 但明确标记为不可用，不能伪造 AI 可信度（兼容离线/旧版接口）。
-    analyses = payload.get("analyses", {})
-    ai_available = payload.get("ai_available", False)
-    ai_fallback_reason = payload.get("ai_fallback_reason", "")
 
-    if ai_available:
-        selected_rows = [row for row in payload["rows"]
-                         if row["chunk_id"] in analyses
-                         and analyses[row["chunk_id"]]["display"]
-                         and analyses[row["chunk_id"]]["final_score"] >= DISPLAY_THRESHOLD]
-        selected_rows.sort(key=lambda row: analyses[row["chunk_id"]]["final_score"], reverse=True)
-        if not selected_rows:
-            # AI 评分过于保守时仍保留向量检索到的代码，避免回答被固定兜底话术替代。
-            ai_fallback_reason = "AI 未筛选出达到阈值的代码块"
-            selected_rows = []
-    else:
-        # AI 分析不可用时仍允许旧版/离线环境生成回答，但 UI 会标注无 AI 评分。
-        selected_rows = payload["rows"]
-
-    if ai_available and not selected_rows:
-        candidate_scores = list(payload.get("confidence_scores", {}).values())
-        context = ("[NO_CODE_EVIDENCE]\n本次候选代码块与用户问题的关联度较低。"
-                   f"候选数量：{len(payload['rows'])}，最高综合可信度：{max(candidate_scores, default=0.0):.4f}。"
-                   "请直接自然回答用户问题，不要引用代码块、不要添加证据编号或源码跳转。")
-        evidence = []
-    else:
-        context, evidence = build_evidence_context(selected_rows, payload["scores"],
-                                                    analyses=analyses if ai_available else None)
-    parts = []
-    async with aclosing(chat.astream_answer(question, context, chat_config["api_key"], chat_config["base_url"], chat_config["model"])) as stream:
-        async for text in stream:
-            token.check()
-            parts.append(text)
-            emit("text", text)
+async def answer(embedding, vectors, repository, chat, version_id, question, embedding_config,
+                 chat_config, token, emit, mode="standard"):
+    assessor = EvidenceAssessmentService(chat, repository if hasattr(repository, "get_runtime_profile") else None)
+    emit("stage", "① 分析问题")
+    try:
+        plan = await assessor.plan(question, chat_config)
+    except Exception as exc:
+        logger.warning("question planning unavailable: %s", type(exc).__name__)
+        plan = fallback_query_plan(question)
     token.check()
-    average_score = (sum(item.get("final_score", item["score"]) for item in evidence) / len(evidence)
-                     if evidence else sum(payload.get("confidence_scores", {}).values()) /
-                     max(1, len(payload.get("confidence_scores", {}))))
-    logger.info("evidence ranking: candidates=%d selected=%d displayed=%d ai_available=%s",
-                len(payload["rows"]), len(selected_rows), len(evidence), ai_available)
-    payload.update(answer="".join(parts), evidence=evidence, average_score=average_score,
-                   ai_available=ai_available, ai_selected_count=len(selected_rows),
-                   displayed_count=len(evidence), analyses=analyses,
-                   ai_fallback_reason=ai_fallback_reason,
-                   evidence_mode=("low_confidence" if ai_available and not evidence else
-                                  "normal" if ai_available else "ai_unavailable"))
-    return payload
+    emit("stage", "② 检索代码")
+    result = await RetrievalService(repository, vectors, embedding).retrieve(
+        version_id, question, mode, embedding_config, plan, token)
+    rows, scores = result["rows"], result["scores"]
+    analyses, assessment_stats, ai_available = {}, {}, False
+    fallback_reason = ""
+    try:
+        analyses, assessment_stats = await assessor.assess_batches(
+            question, plan, rows, chat_config, token, emit) if rows else ({}, {})
+        if rows and not analyses:
+            raise ValueError("AI 未返回有效证据评估")
+        ai_available = bool(analyses)
+    except Exception as exc:
+        logger.warning("multidimensional assessment unavailable: %s", type(exc).__name__)
+        fallback_reason = f"证据评估不可用（{type(exc).__name__}），按向量相关性排序"
+    token.check()
+    if ai_available and any(item.get("display") and item.get("evidence_role") != "irrelevant"
+                            for item in analyses.values()):
+        emit("stage", "④ 统一校准")
+        try:
+            analyses = await assessor.calibrate(plan, rows, analyses, chat_config)
+        except Exception as exc:
+            logger.warning("calibration unavailable: %s", type(exc).__name__)
+    selected = _select_evidence(rows, analyses, scores, plan, mode, ai_available)
+    # 无证据是正常的对话场景；仍调用 Chat，但不附加无关代码和虚构引用。
+    no_code_evidence = not selected
+    context_rows = []
+    per_chunk_budget = max(400, min(2400, 14000 // max(1, len(selected))))
+    for row in selected:
+        value = dict(row)
+        excerpt = make_excerpt(row, question, per_chunk_budget)
+        value["content"] = excerpt.content
+        context_rows.append(value)
+        if row["chunk_id"] in analyses:
+            analyses[row["chunk_id"]]["truncated"] = excerpt.truncated
+    context, evidence = build_evidence_context(context_rows, scores, limit=len(context_rows),
+                                               analyses=analyses if ai_available else None)
+    if no_code_evidence:
+        context = ("[NO_CODE_EVIDENCE]\n当前未选出与问题相关的代码证据。"
+                   "日常交流请自然回应；如果用户询问当前项目的具体实现，"
+                   "请说明源码依据不足，并提示需要补充的文件或问题信息。不要编造项目事实或引用编号。")
+    for item in evidence:
+        detail = analyses.get(item["chunk_id"], {})
+        item.update({"evidence_role": detail.get("evidence_role"),
+                     "supports_aspects": detail.get("supports_aspects", []),
+                     "truncated": detail.get("truncated", False),
+                     **{key: detail.get(key) for key in ("relevance", "direct_support",
+                         "completeness", "structural_consistency")}})
+    emit("stage", "⑤ 生成回答")
+    parts = []
+    async def stream_context(value):
+        async with aclosing(chat.astream_answer(question, value, chat_config["api_key"],
+                                               chat_config["base_url"], chat_config["model"])) as stream:
+            async for text in stream:
+                token.check()
+                parts.append(text)
+                emit("text", text)
+    try:
+        await stream_context(context)
+    except Exception as exc:
+        if parts or no_code_evidence or not is_context_overflow(exc):
+            raise
+        # 只有尚未输出任何字符时才缩减并重试，避免回答重复拼接。
+        selected = selected[:max(1, len(selected) // 2)]
+        shortened = []
+        for row in selected:
+            value = dict(row)
+            value["content"] = make_excerpt(row, question, max(400, per_chunk_budget // 2)).content
+            shortened.append(value)
+        context, evidence = build_evidence_context(shortened, scores,
+                                                    limit=len(selected), analyses=analyses if ai_available else None)
+        await stream_context(context)
+    token.check()
+    answer_text = "".join(parts)
+    reliability = None
+    score_mode = "no_code_evidence" if no_code_evidence else "vector_fallback" if not ai_available else "unverified"
+    if ai_available and evidence:
+        emit("stage", "⑥ 核验覆盖度")
+        try:
+            verification = await assessor.verify_answer(question, answer_text, plan, evidence, chat_config)
+            reliability = calculate_reliability(plan,
+                [analyses[item["chunk_id"]] for item in evidence if item["chunk_id"] in analyses], verification)
+            score_mode = "full"
+        except Exception as exc:
+            logger.warning("answer verification unavailable: %s", type(exc).__name__)
+    average = (sum(item.get("final_score", item["score"]) for item in evidence) / len(evidence)
+               if evidence else None)
+    return {"question": question, "answer": answer_text, "rows": rows, "scores": scores,
+            "confidence_scores": {key: value["evidence_score"] for key, value in analyses.items()}
+                                 if ai_available else scores,
+            "evidence": evidence, "average_score": average, "ai_available": ai_available,
+            "ai_selected_count": len(selected), "displayed_count": len(evidence),
+            "analyses": analyses, "ai_fallback_reason": fallback_reason,
+            "evidence_mode": "low_relevance" if no_code_evidence else "normal" if ai_available else "ai_unavailable",
+            "score_mode": score_mode, "query_plan": serializable_plan(plan),
+            "retrieval_stats": {**result["stats"], "final_evidence": len(evidence)},
+            "assessment_stats": assessment_stats, "reliability": reliability,
+            "version_id": version_id, "mode": mode}
+
+
+def _select_evidence(rows, analyses, scores, plan, mode, ai_available):
+    cap = 16 if mode == "deep" else 6
+    if not ai_available:
+        return rows[:cap]
+    candidates = [row for row in rows if analyses.get(row["chunk_id"], {}).get("display")
+                  and analyses[row["chunk_id"]].get("evidence_role") != "irrelevant"]
+    candidates.sort(key=lambda row: (analyses[row["chunk_id"]].get("calibrated_rank", 999),
+                                     -analyses[row["chunk_id"]]["evidence_score"]))
+    selected, covered = [], set()
+    for aspect in plan.aspects:
+        matching = [row for row in candidates if aspect.aspect_id in analyses[row["chunk_id"]]["supports_aspects"]]
+        if matching and matching[0]["chunk_id"] not in covered:
+            selected.append(matching[0]); covered.add(matching[0]["chunk_id"])
+    for row in candidates:
+        if len(selected) >= cap:
+            break
+        if row["chunk_id"] not in covered:
+            selected.append(row); covered.add(row["chunk_id"])
+    return selected[:cap]
 
 
 async def embed(embedding, vectors, version_id, chunks, config, token, emit):
@@ -228,7 +309,7 @@ async def test_connection(kind, config):
     async with AsyncOpenAI(api_key=config["api_key"], base_url=config["base_url"], timeout=30.0, max_retries=0) as client:
         if kind == "chat":
             await client.chat.completions.create(model=config["model"], messages=[{"role": "user", "content": "连接测试，请回复 ok"}])
-            return f"连接成功，模型 {config['model']} 可用"
+            return f"Chat API 连接成功，模型 {config['model']} 可用。系统会自动分批处理代码证据。"
         dimensions = int(config["dimensions"])
         response = await client.embeddings.create(model=config["model"], input=["连接测试"], dimensions=dimensions, encoding_format="float")
         actual = len(response.data[0].embedding)

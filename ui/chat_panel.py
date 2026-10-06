@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
+    QComboBox,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
@@ -303,7 +304,10 @@ class EvidenceCard(QFrame):
         tooltip = f"点击定位到 {path}:{start_line}-{end_line}"
         reason = item.get("reason", "")
         if reason:
-            tooltip += f"\n可信度依据：{reason}"
+            tooltip += f"\n证据支持依据：{reason}"
+        if item.get("relevance") is not None:
+            tooltip += ("\n相关性 {relevance:.0%} · 直接支持 {direct_support:.0%} · "
+                        "完整性 {completeness:.0%} · 结构一致性 {structural_consistency:.0%}").format(**item)
         self.setToolTip(tooltip)
 
         layout = QVBoxLayout(self)
@@ -321,6 +325,9 @@ class EvidenceCard(QFrame):
         head.addWidget(symbol, 1)
         if ai_score is not None:
             score_label = QLabel(f"可信度 {score:.2f} · AI {float(ai_score):.2f} · 向量 {float(vector_score or 0):.2f}")
+        elif item.get("evidence_role") in {"direct", "supporting", "context", "irrelevant"}:
+            roles = {"direct": "直接证据", "supporting": "辅助证据", "context": "上下文", "irrelevant": "低相关"}
+            score_label = QLabel(f"{roles[item['evidence_role']]} · 支持度 {score:.2f}")
         else:
             score_label = QLabel(f"相似度 {score:.4f}")
         score_label.setObjectName("evidenceScore")
@@ -346,6 +353,17 @@ class EvidenceCard(QFrame):
             rationale.setObjectName("mutedLabel")
             rationale.setWordWrap(True)
             layout.addWidget(rationale)
+        points = item.get("evidence_points") or []
+        if points:
+            detail = QLabel("依据：" + "；".join(str(point) for point in points[:3]))
+            detail.setWordWrap(True)
+            detail.setObjectName("mutedLabel")
+            layout.addWidget(detail)
+        if item.get("limitations"):
+            limitation = QLabel("局限：" + str(item["limitations"]))
+            limitation.setWordWrap(True)
+            limitation.setObjectName("mutedLabel")
+            layout.addWidget(limitation)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API name
         if event.button() == Qt.MouseButton.LeftButton:
@@ -457,6 +475,11 @@ class ChatPanel(QWidget):
         shortcut_hint.setObjectName("mutedLabel")
         actions.addWidget(shortcut_hint)
         actions.addStretch()
+        self.mode_selector = QComboBox()
+        self.mode_selector.addItem("标准分析", "standard")
+        self.mode_selector.addItem("深入分析", "deep")
+        self.mode_selector.setToolTip("标准适合定位和单一方法；深入适合调用链、架构和跨文件问题")
+        actions.addWidget(self.mode_selector)
         self.search_button = QPushButton("语义检索")
         self.search_button.setObjectName("ghostButton")
         self.search_button.setIcon(icon("search", "#46566E", 15))
@@ -472,6 +495,144 @@ class ChatPanel(QWidget):
 
     def question_text(self) -> str:
         return self.input.toPlainText().strip()
+
+    def analysis_mode(self) -> str:
+        return self.mode_selector.currentData() or "standard"
+
+    def update_stage(self, text: str) -> None:
+        if self._busy_row is not None:
+            bubble = self._busy_row.findChild(ProgressBubble)
+            if bubble is not None:
+                bubble.label.setText(text)
+        # 回答文本流结束后还要核验覆盖度并整理最终引用。此时旧的进度气泡
+        # 已被回答气泡替换，因此需要同步更新回答底部的阶段提示。
+        if self._stream_label is not None and text.startswith("⑥"):
+            self._stream_label.setText("正在生成证据…")
+            self._scroll_to_bottom()
+
+    def add_reliability(self, result: dict | None, stats: dict, mode: str, question: str = "", evidence: list | None = None) -> None:
+        """只在完成结构化核验后显示程序计算的可靠度。"""
+        bubbles = self.findChildren(AssistantBubble)
+        host = bubbles[-1] if bubbles else None
+        if mode == "no_code_evidence":
+            if host is not None:
+                host.set_analysis_note("代码证据相关性：低 · 本次为普通 AI 回答，未使用源码证据，不进行代码可靠度评分。")
+            return
+        if result is None:
+            if host is not None:
+                host.set_analysis_note("回答可靠度：待核验。" if mode != "vector_fallback"
+                                       else "证据评估不可用；按向量相关性排序，不显示回答可靠度。")
+            return
+        # 每张可靠度卡片只持有本条回答的证据，避免跳转到后来回答的源码。
+        evidence_by_number = {item["number"]: dict(item) for item in (evidence or [])}
+        card = QFrame()
+        card.setObjectName("reliabilityCard")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+        def label(text, target=layout, name="", muted=False):
+            widget = QLabel(text)
+            widget.setTextFormat(Qt.TextFormat.PlainText)
+            widget.setWordWrap(True)
+            widget.setMinimumWidth(0)
+            widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            widget.setObjectName(name or ("mutedLabel" if muted else ""))
+            target.addWidget(widget)
+            return widget
+        title = label(f"回答可靠度  {round(result['score'] * 100)} / 100 · {result['level']}", name="sectionTitle")
+        title.setToolTip("根据当前证据支持度、问题覆盖度、可追溯性和引用核验计算")
+        score_bar = QProgressBar()
+        score_bar.setRange(0, 100)
+        score_bar.setValue(round(result["score"] * 100))
+        score_bar.setTextVisible(False)
+        score_bar.setFixedHeight(5)
+        score_bar.setObjectName("reliabilityBar")
+        layout.addWidget(score_bar)
+        aspects = result["aspects"]
+        states = [("covered", "已解答", ""), ("partial", "部分解答", ""),
+                  ("not_verifiable", "解答状态无法判定", ""), ("missing", "未解答", "")]
+        def answer_status(item):
+            return item.get("answer_status", item["status"])
+        counts = {state: sum(answer_status(item) == state for item in aspects) for state, _, _ in states}
+        label(f"共 {len(aspects)} 个问题要点 · 已解答 {counts['covered']} 个 · 部分解答 {counts['partial']} 个\n"
+              f"无法判定 {counts['not_verifiable']} 个 · 未解答 {counts['missing']} 个", name="coverageSummary")
+        label("解答状态表示回答是否解释了该要点；证据是否充分另行标注，已解答不等于已证实。", muted=True)
+        for state, state_name, mark in states:
+            group = [(index, item) for index, item in enumerate(aspects, 1) if answer_status(item) == state]
+            if not group:
+                continue
+            heading = label(f"{state_name} · {len(group)} 项", name="sectionTitle")
+            set_tone(heading, {"covered": "success", "partial": "warning", "missing": "error", "not_verifiable": "muted"}[state])
+            for index, item in group:
+                section = QFrame()
+                section.setObjectName("coverageItem")
+                inner = QVBoxLayout(section)
+                inner.setContentsMargins(10, 9, 10, 9)
+                inner.setSpacing(5)
+                label(f"要点 {index} · {item['text']}", inner)
+                references = [evidence_by_number[n] for n in item.get("supporting_evidence", []) if n in evidence_by_number]
+                if references:
+                    for entry in references:
+                        reason = entry.get("reason") or "该证据参与本要点核验"
+                        label(f"依据 [{entry['number']}]：{reason}", inner, muted=True)
+                        button = QPushButton(f"查看证据 [{entry['number']}] · {entry.get('symbol', '源码')}")
+                        button.setObjectName("ghostButton")
+                        button.setMinimumWidth(0)
+                        button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                        button.setToolTip(f"{entry.get('path', '')}:{entry.get('start_line', '')}-{entry.get('end_line', '')}")
+                        button.clicked.connect(lambda _checked=False, payload=entry: self.evidence_activated.emit(payload))
+                        inner.addWidget(button)
+                if item.get("evidence_warning"):
+                    label("证据说明：" + item["evidence_warning"], inner, muted=True)
+                if state != "covered":
+                    label("待补充：" + (item.get("missing_reason") or "该要点尚未完整解答，需要进一步分析。"), inner, muted=True)
+                elif not references:
+                    label("本要点没有可定位的引用，尚不能确认源码依据。", inner, muted=True)
+                layout.addWidget(section)
+        details_button = QPushButton("展开评分组成与核验结果")
+        details_button.setObjectName("ghostButton")
+        details_button.setCheckable(True)
+        details = QWidget()
+        details_layout = QVBoxLayout(details)
+        details_layout.setContentsMargins(0, 0, 0, 0)
+        for name, key, weight in (("证据支持度", "evidence_support", 40), ("有证据支持的解答比例", "coverage_score", 35),
+                                  ("结论可追溯性", "grounded_claim_ratio", 15), ("引用准确性", "citation_accuracy", 10)):
+            label(f"{name}：{result[key]:.0%} · 权重 {weight}%", details_layout, muted=True)
+        label(f"冲突扣分：{result['contradiction_penalty'] * 100:.0f} 分", details_layout, muted=True)
+        for conflict in result.get("contradictions", []):
+            label("冲突：" + str(conflict), details_layout, muted=True)
+        details.hide()
+        details_button.toggled.connect(details.setVisible)
+        details_button.toggled.connect(lambda checked: details_button.setText("收起评分组成与核验结果" if checked else "展开评分组成与核验结果"))
+        layout.addWidget(details_button)
+        layout.addWidget(details)
+        label("可靠度反映本次源码证据的支持程度，不是答案正确的概率。", muted=True)
+        direct = next((entry for entry in evidence_by_number.values() if entry.get("evidence_role") == "direct"), None)
+        if direct:
+            locate = QPushButton("定位本回答的直接证据")
+            locate.setObjectName("ghostButton")
+            locate.clicked.connect(lambda _checked=False, payload=direct: self.evidence_activated.emit(payload))
+            layout.addWidget(locate)
+        missing = [item["text"] for item in aspects if answer_status(item) != "covered" or item.get("evidence_status") == "insufficient"]
+        if missing:
+            for text, prompt in (
+                ("继续补充解答与证据", "请进一步检索并解释：" + "；".join(missing)),
+                ("查看调用链", "请结合调用关系分析：" + question),
+                ("重新生成详细回答", "请完整回答并核对每个问题要点：" + question),
+            ):
+                button = QPushButton(text)
+                button.setObjectName("ghostButton")
+                button.clicked.connect(lambda _checked=False, text=prompt: self._prepare_followup(text))
+                layout.addWidget(button)
+        if host is not None:
+            host._layout.addWidget(card)
+        else:
+            self._add_row(card, False)
+
+    def _prepare_followup(self, text: str) -> None:
+        self.mode_selector.setCurrentIndex(1)
+        self.input.setPlainText(text)
+        self.input.setFocus()
 
     def clear_question(self) -> None:
         self.input.clear()

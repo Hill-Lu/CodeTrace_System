@@ -118,7 +118,41 @@ CREATE TABLE IF NOT EXISTS embedding_cache (
  UNIQUE(embedding_input_hash, model, dimensions, text_version)
 );
 
+-- AST 符号关系与可解释问答评估；老数据保留，新增表幂等建立。
+CREATE TABLE IF NOT EXISTS symbol_relations (
+ relation_id TEXT PRIMARY KEY, version_id TEXT NOT NULL, source_chunk_id TEXT NOT NULL,
+ relation_type TEXT NOT NULL, target_symbol TEXT NOT NULL, target_chunk_id TEXT,
+ confidence REAL NOT NULL, created_at TEXT NOT NULL,
+ FOREIGN KEY(version_id) REFERENCES project_versions(version_id) ON DELETE CASCADE,
+ FOREIGN KEY(source_chunk_id) REFERENCES code_chunks(chunk_id) ON DELETE CASCADE,
+ FOREIGN KEY(target_chunk_id) REFERENCES code_chunks(chunk_id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS answer_assessments (
+ message_id TEXT PRIMARY KEY, version_id TEXT, algorithm_version TEXT NOT NULL,
+ score_mode TEXT NOT NULL, reliability_score REAL, reliability_level TEXT NOT NULL,
+ details_json TEXT NOT NULL, created_at TEXT NOT NULL,
+ FOREIGN KEY(message_id) REFERENCES messages(message_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS answer_aspects (
+ message_id TEXT NOT NULL, aspect_id TEXT NOT NULL, text TEXT NOT NULL,
+ weight REAL NOT NULL, status TEXT NOT NULL, missing_reason TEXT,
+ PRIMARY KEY(message_id, aspect_id), FOREIGN KEY(message_id) REFERENCES messages(message_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS evidence_assessments (
+ message_id TEXT NOT NULL, chunk_id TEXT NOT NULL, role TEXT NOT NULL,
+ support_score REAL NOT NULL, details_json TEXT NOT NULL,
+ PRIMARY KEY(message_id, chunk_id), FOREIGN KEY(message_id) REFERENCES messages(message_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS model_runtime_profiles (
+ connection_hash TEXT NOT NULL, model TEXT NOT NULL, successful_batch_budget INTEGER NOT NULL,
+ last_overflow_at TEXT, last_success_at TEXT, PRIMARY KEY(connection_hash, model)
+);
+
 CREATE INDEX IF NOT EXISTS idx_files_version ON files(version_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_file ON code_chunks(file_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_symbol ON code_chunks(symbol_name);
+CREATE INDEX IF NOT EXISTS idx_chunks_parent ON code_chunks(parent_symbol);
+CREATE INDEX IF NOT EXISTS idx_files_version_path ON files(version_id, relative_path);
+CREATE INDEX IF NOT EXISTS idx_relations_source ON symbol_relations(version_id, source_chunk_id);
 CREATE INDEX IF NOT EXISTS idx_embedding_cache_lookup
  ON embedding_cache(embedding_input_hash, model, dimensions, text_version);

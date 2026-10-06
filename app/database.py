@@ -58,8 +58,40 @@ CREATE TABLE IF NOT EXISTS embedding_cache (
  vector_length INTEGER NOT NULL, created_at TEXT NOT NULL,
  UNIQUE(embedding_input_hash, model, dimensions, text_version)
 );
+CREATE TABLE IF NOT EXISTS symbol_relations (
+ relation_id TEXT PRIMARY KEY, version_id TEXT NOT NULL, source_chunk_id TEXT NOT NULL,
+ relation_type TEXT NOT NULL, target_symbol TEXT NOT NULL, target_chunk_id TEXT,
+ confidence REAL NOT NULL, created_at TEXT NOT NULL,
+ FOREIGN KEY(version_id) REFERENCES project_versions(version_id) ON DELETE CASCADE,
+ FOREIGN KEY(source_chunk_id) REFERENCES code_chunks(chunk_id) ON DELETE CASCADE,
+ FOREIGN KEY(target_chunk_id) REFERENCES code_chunks(chunk_id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS answer_assessments (
+ message_id TEXT PRIMARY KEY, version_id TEXT, algorithm_version TEXT NOT NULL,
+ score_mode TEXT NOT NULL, reliability_score REAL, reliability_level TEXT NOT NULL,
+ details_json TEXT NOT NULL, created_at TEXT NOT NULL,
+ FOREIGN KEY(message_id) REFERENCES messages(message_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS answer_aspects (
+ message_id TEXT NOT NULL, aspect_id TEXT NOT NULL, text TEXT NOT NULL,
+ weight REAL NOT NULL, status TEXT NOT NULL, missing_reason TEXT,
+ PRIMARY KEY(message_id, aspect_id), FOREIGN KEY(message_id) REFERENCES messages(message_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS evidence_assessments (
+ message_id TEXT NOT NULL, chunk_id TEXT NOT NULL, role TEXT NOT NULL,
+ support_score REAL NOT NULL, details_json TEXT NOT NULL,
+ PRIMARY KEY(message_id, chunk_id), FOREIGN KEY(message_id) REFERENCES messages(message_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS model_runtime_profiles (
+ connection_hash TEXT NOT NULL, model TEXT NOT NULL, successful_batch_budget INTEGER NOT NULL,
+ last_overflow_at TEXT, last_success_at TEXT, PRIMARY KEY(connection_hash, model)
+);
 CREATE INDEX IF NOT EXISTS idx_files_version ON files(version_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_file ON code_chunks(file_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_symbol ON code_chunks(symbol_name);
+CREATE INDEX IF NOT EXISTS idx_chunks_parent ON code_chunks(parent_symbol);
+CREATE INDEX IF NOT EXISTS idx_files_version_path ON files(version_id, relative_path);
+CREATE INDEX IF NOT EXISTS idx_relations_source ON symbol_relations(version_id, source_chunk_id);
 CREATE INDEX IF NOT EXISTS idx_embedding_cache_lookup ON embedding_cache(embedding_input_hash, model, dimensions, text_version);
 """
 
@@ -259,6 +291,15 @@ class Repository:
         with self.connection() as conn:
             return conn.execute("SELECT * FROM embeddings WHERE index_id=? AND vector_row=?", (index_id, vector_row)).fetchone()
 
+    def update_vector_index_path(self, index_id: str, path: str) -> None:
+        with self.connection() as conn:
+            conn.execute("UPDATE vector_indexes SET index_path=? WHERE index_id=?", (path, index_id))
+
+    def list_embedding_rows(self, index_id: str):
+        with self.connection() as conn:
+            return conn.execute("SELECT vector_row, chunk_id, chunk_hash FROM embeddings "
+                                "WHERE index_id=? ORDER BY vector_row", (index_id,)).fetchall()
+
 
     def list_chunks_by_ids(self, version_id: str, chunk_ids: list[str]):
         """按检索结果顺序之外的安全集合查询代码块详情。"""
@@ -270,6 +311,50 @@ class Repository:
             rows = conn.execute(f"SELECT c.*, f.relative_path, f.absolute_path, f.language FROM code_chunks c JOIN files f ON f.file_id=c.file_id WHERE f.version_id=? AND c.chunk_id IN ({placeholders})", params).fetchall()
         order = {chunk_id: index for index, chunk_id in enumerate(chunk_ids)}
         return sorted(rows, key=lambda row: order.get(row["chunk_id"], len(order)))
+
+    def find_chunks_by_symbols(self, version_id: str, symbols: list[str], limit: int = 12):
+        """只在当前项目版本按符号精确匹配，避免扫描全部源码。"""
+        values = [item for item in symbols if item and len(item) >= 2][:12]
+        if not values:
+            return []
+        placeholders = ",".join("?" for _ in values)
+        with self.connection() as conn:
+            return conn.execute(
+                f"SELECT c.*, f.relative_path, f.absolute_path, f.language FROM code_chunks c "
+                f"JOIN files f ON f.file_id=c.file_id WHERE f.version_id=? "
+                f"AND c.symbol_name COLLATE NOCASE IN ({placeholders}) LIMIT ?",
+                [version_id, *values, limit],
+            ).fetchall()
+
+    def find_chunks_by_paths(self, version_id: str, hints: list[str], limit: int = 8):
+        values = [item.replace("\\", "/").split("/")[-1] for item in hints if item][:5]
+        if not values:
+            return []
+        where = " OR ".join("f.relative_path LIKE ?" for _ in values)
+        with self.connection() as conn:
+            return conn.execute(
+                "SELECT c.*, f.relative_path, f.absolute_path, f.language FROM code_chunks c "
+                f"JOIN files f ON f.file_id=c.file_id WHERE f.version_id=? AND ({where}) LIMIT ?",
+                [version_id, *(f"%{item}%" for item in values), limit],
+            ).fetchall()
+
+    def related_chunk_ids(self, version_id: str, chunk_id: str, limit: int = 12) -> list[str]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT CASE WHEN source_chunk_id=? THEN target_chunk_id ELSE source_chunk_id END AS neighbor "
+                "FROM symbol_relations WHERE version_id=? AND "
+                "((source_chunk_id=? AND target_chunk_id IS NOT NULL) OR target_chunk_id=?) "
+                "ORDER BY confidence DESC LIMIT ?",
+                (chunk_id, version_id, chunk_id, chunk_id, max(0, limit)),
+            ).fetchall()
+        return [row[0] for row in rows]
+
+    def save_symbol_relations(self, version_id: str, records: list[tuple]) -> None:
+        with self.connection() as conn:
+            conn.execute("DELETE FROM symbol_relations WHERE version_id=?", (version_id,))
+            conn.executemany(
+                "INSERT INTO symbol_relations VALUES (?, ?, ?, ?, ?, ?, ?, ?)", records,
+            )
 
 
     def project_id_for_version(self, version_id: str) -> str:
@@ -346,10 +431,12 @@ class Repository:
             )
 
     def save_completed_answer(self, conversation_id: str, project_id: str, question: str,
-                              answer: str, evidence: list[dict], score: float,
-                              level: str, reason: str, created_at: str) -> None:
+                              answer: str, evidence: list[dict], score: float | None,
+                              level: str, reason: str, created_at: str,
+                              assessment: dict | None = None) -> str:
         """完整回答、问题和证据原子保存，任何一项失败都回滚。"""
         from uuid import uuid4
+        import json
         if not answer.strip():
             raise ValueError("不能保存空回答")
         answer_id = str(uuid4())
@@ -367,3 +454,48 @@ class Repository:
             ])
             conn.execute("INSERT INTO evidence_scores VALUES (?, ?, ?, ?, ?)",
                          (str(uuid4()), answer_id, score, level, reason))
+            if assessment is not None:
+                reliability = assessment.get("reliability") or {}
+                conn.execute("INSERT INTO answer_assessments VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (
+                    answer_id, assessment.get("version_id"), "reliability-v1",
+                    assessment.get("score_mode", "unverified"), reliability.get("score"),
+                    "不适用" if assessment.get("score_mode") == "no_code_evidence" else reliability.get("level", "待核验"), json.dumps({
+                        "query_plan": assessment.get("query_plan", {}),
+                        "retrieval_stats": assessment.get("retrieval_stats", {}),
+                        "assessment_stats": assessment.get("assessment_stats", {}),
+                        "reliability": reliability, "mode": assessment.get("mode", "standard"),
+                    }, ensure_ascii=False), created_at))
+                aspects = {item["aspect_id"]: item for item in assessment.get("query_plan", {}).get("aspects", [])}
+                statuses = {item["aspect_id"]: item for item in reliability.get("aspects", [])}
+                conn.executemany("INSERT INTO answer_aspects VALUES (?, ?, ?, ?, ?, ?)", [
+                    (answer_id, key, item["text"], item["weight"],
+                     statuses.get(key, {}).get("status", "not_verifiable"),
+                     statuses.get(key, {}).get("missing_reason", ""))
+                    for key, item in aspects.items()])
+                analyses = assessment.get("analyses", {})
+                conn.executemany("INSERT INTO evidence_assessments VALUES (?, ?, ?, ?, ?)", [
+                    (answer_id, item["chunk_id"], analyses[item["chunk_id"]].get("evidence_role", "context"),
+                     analyses[item["chunk_id"]]["evidence_score"],
+                     json.dumps(analyses[item["chunk_id"]], ensure_ascii=False))
+                    for item in evidence if item["chunk_id"] in analyses])
+        return answer_id
+
+    def get_answer_assessment(self, message_id: str):
+        with self.connection() as conn:
+            return conn.execute("SELECT * FROM answer_assessments WHERE message_id=?", (message_id,)).fetchone()
+
+    def get_runtime_profile(self, connection_hash: str, model: str):
+        with self.connection() as conn:
+            return conn.execute("SELECT * FROM model_runtime_profiles WHERE connection_hash=? AND model=?",
+                                (connection_hash, model)).fetchone()
+
+    def update_runtime_profile(self, connection_hash: str, model: str, budget: int,
+                               overflow: bool, now: str) -> None:
+        with self.connection() as conn:
+            conn.execute("INSERT INTO model_runtime_profiles VALUES (?, ?, ?, ?, ?) "
+                         "ON CONFLICT(connection_hash, model) DO UPDATE SET "
+                         "successful_batch_budget=excluded.successful_batch_budget, "
+                         "last_overflow_at=CASE WHEN ? THEN excluded.last_overflow_at ELSE model_runtime_profiles.last_overflow_at END, "
+                         "last_success_at=CASE WHEN ? THEN model_runtime_profiles.last_success_at ELSE excluded.last_success_at END",
+                         (connection_hash, model, budget, now if overflow else None,
+                          None if overflow else now, overflow, overflow))

@@ -142,6 +142,19 @@ class EmbeddingService:
             raise RuntimeError("Embedding 接口没有返回查询向量")
         return vectors[0]
 
+    async def aembed_queries(self, queries, api_key, base_url, model="text-embedding-v4", dimensions=1024):
+        """批量生成问题向量，遵守 text-embedding-v4 每批最多十条的限制。"""
+        if not queries or any(not str(item).strip() for item in queries):
+            raise ValueError("检索问题不能为空")
+        results = []
+        for start in range(0, len(queries), self.batch_size):
+            batch = queries[start:start + self.batch_size]
+            vectors = await self._arequest(batch, api_key, base_url, model, dimensions)
+            if len(vectors) != len(batch):
+                raise RuntimeError("Embedding 接口返回数量与请求数量不一致")
+            results.extend(vectors)
+        return results
+
     async def aembed_chunks(self, chunks, api_key, base_url, model="text-embedding-v4", dimensions=1024):
         results = []
         async for batch_results in self.aembed_batches(chunks, api_key, base_url, model, dimensions, concurrency=1):

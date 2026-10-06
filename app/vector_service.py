@@ -17,11 +17,20 @@ def _normalize(vector: list[float]) -> list[float]:
 
 
 class VectorService:
-    """优先使用 FAISS；FAISS 不可用时使用 JSON 向量文件完成后备检索。"""
+    """优先使用 FAISS；后备使用 NumPy 磁盘矩阵和分块检索。"""
 
     def __init__(self, storage_root: Path, repository) -> None:
         self.storage_root = storage_root
         self.repository = repository
+
+    @staticmethod
+    def _write_metadata(path: Path, metadata) -> None:
+        sidecar = path.with_name("metadata.json")
+        temporary = path.with_name("metadata.tmp.json")
+        temporary.write_text(json.dumps({"rows": [
+            {"vector_row": number, "chunk_id": item[0], "chunk_hash": item[1]}
+            for number, item in enumerate(metadata)]}, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(sidecar)
 
     def _paths(self, project_id: str, version_id: str, model: str,
                dimensions: int) -> tuple[Path, Path]:
@@ -44,7 +53,8 @@ class VectorService:
         )
         faiss_path.parent.mkdir(parents=True, exist_ok=True)
         staged_faiss = faiss_path.with_name(f"{index_id}.tmp.faiss")
-        staged_json = json_path.with_name(f"{index_id}.tmp.json")
+        npy_path = json_path.with_name("vectors.npy")
+        staged_json = npy_path.with_name(f"{index_id}.tmp.npy")
         backup = None
         published = False
         try:
@@ -59,8 +69,9 @@ class VectorService:
                 faiss.write_index(index, str(staged_faiss))
                 staged, index_path = staged_faiss, faiss_path
             except (ImportError, RuntimeError, AttributeError):
-                staged_json.write_text(json.dumps({"dimensions": dimensions, "vectors": normalized}), encoding="utf-8")
-                staged, index_path = staged_json, json_path
+                import numpy as np
+                np.save(staged_json, np.asarray(normalized, dtype="float32"))
+                staged, index_path = staged_json, npy_path
             if token:
                 token.check()
             # 下面是不可中断的短提交区：失败恢复原文件，数据库整组元数据回滚。
@@ -79,6 +90,8 @@ class VectorService:
                 raise
             if backup is not None:
                 backup.unlink(missing_ok=True)
+            if index_path.suffix == ".npy":
+                self._write_metadata(index_path, [(item.chunk_id, item.chunk_hash) for item in embeddings])
             return VectorIndex(index_id, version_id, model, dimensions, str(index_path), len(embeddings), "ready")
         finally:
             staged_faiss.unlink(missing_ok=True)
@@ -97,7 +110,8 @@ class VectorService:
         faiss_path, json_path = self._paths(self.repository.project_id_for_version(version_id), version_id, model, dimensions)
         faiss_path.parent.mkdir(parents=True, exist_ok=True)
         staged_faiss = faiss_path.with_name(f"{index_id}.tmp.faiss")
-        staged_json = json_path.with_name(f"{index_id}.tmp.json")
+        npy_path = json_path.with_name("vectors.npy")
+        staged_json = npy_path.with_name(f"{index_id}.tmp.npy")
         backup = None
         published = False
         metadata = []
@@ -121,16 +135,23 @@ class VectorService:
                 faiss.write_index(index, str(staged_faiss))
                 staged, index_path = staged_faiss, faiss_path
             else:
-                normalized = []
+                import numpy as np
+                matrix = np.lib.format.open_memmap(staged_json, mode="w+", dtype="float32",
+                                                   shape=(chunk_count, dimensions))
+                row_number = 0
                 for chunk_id, chunk_hash, vector in items:
                     if token:
                         token.check()
                     if len(vector) != dimensions:
                         raise ValueError("Embedding 向量维度与配置不一致")
-                    normalized.append(_normalize(vector))
+                    if row_number >= chunk_count:
+                        raise RuntimeError("向量数量与代码块数量不一致")
+                    matrix[row_number] = _normalize(vector)
+                    row_number += 1
                     metadata.append((chunk_id, chunk_hash))
-                staged_json.write_text(json.dumps({"dimensions": dimensions, "vectors": normalized}), encoding="utf-8")
-                staged, index_path = staged_json, json_path
+                matrix.flush()
+                del matrix
+                staged, index_path = staged_json, npy_path
             if len(metadata) != chunk_count:
                 raise RuntimeError("向量数量与代码块数量不一致")
             if index_path.exists():
@@ -150,6 +171,8 @@ class VectorService:
                 raise
             if backup is not None:
                 backup.unlink(missing_ok=True)
+            if index_path.suffix == ".npy":
+                self._write_metadata(index_path, metadata)
             return VectorIndex(index_id, version_id, model, dimensions, str(index_path), chunk_count, "ready")
         finally:
             staged_faiss.unlink(missing_ok=True)
@@ -174,6 +197,30 @@ class VectorService:
             except (ImportError, RuntimeError, OSError) as exc:
                 raise RuntimeError(f"无法加载 FAISS 索引：{type(exc).__name__}") from exc
         else:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            scores = sorted(((row, sum(a * b for a, b in zip(query, vector))) for row, vector in enumerate(payload["vectors"])), key=lambda pair: pair[1], reverse=True)[:top_k]
+            import numpy as np
+            if path.suffix == ".json":
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                npy_path = path.with_name("vectors.npy")
+                temporary = path.with_name("vectors.migrating.npy")
+                np.save(temporary, np.asarray(payload["vectors"], dtype="float32"))
+                temporary.replace(npy_path)
+                self.repository.update_vector_index_path(index["index_id"], str(npy_path))
+                rows = self.repository.list_embedding_rows(index["index_id"])
+                self._write_metadata(npy_path, [(row["chunk_id"], row["chunk_hash"]) for row in rows])
+                path = npy_path
+            if not path.is_file():
+                raise FileNotFoundError(f"向量索引文件不存在：{path}")
+            matrix = np.load(path, mmap_mode="r")
+            if matrix.ndim != 2 or matrix.shape[1] != dimensions:
+                raise ValueError("向量索引维度不匹配，请重新生成向量")
+            query_array = np.asarray(query, dtype="float32")
+            scores = []
+            for start in range(0, len(matrix), 8192):
+                values = np.matmul(matrix[start:start + 8192], query_array)
+                count = min(top_k, len(values))
+                if count:
+                    selected = np.argpartition(values, -count)[-count:]
+                    scores.extend((start + int(row), float(values[row])) for row in selected)
+            scores.sort(key=lambda item: item[1], reverse=True)
+            scores = scores[:top_k]
         return [SearchResult(row["chunk_id"], score, vector_row) for vector_row, score in scores for row in [self.repository.embedding_by_row(index["index_id"], vector_row)] if row]

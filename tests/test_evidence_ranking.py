@@ -11,7 +11,7 @@ from app.workflows import _normalized_vector_score, answer, search
 class EvidenceRankingTests(unittest.TestCase):
     def _search_fixtures(self, analysis):
         rows = [{
-            "chunk_id": "a", "relative_path": "main.py", "symbol_name": "run",
+            "chunk_id": "a", "relative_path": "main.py", "symbol_name": "run", "parent_symbol": None, "parse_mode": "ast",
             "start_line": 1, "end_line": 2, "node_type": "function", "content": "def run(): pass",
         }]
 
@@ -32,20 +32,20 @@ class EvidenceRankingTests(unittest.TestCase):
                 return rows
 
         class Chat:
-            async def analyze_evidence(self, *args):
-                return analysis
+            async def json_completion(self, *args):
+                return {"items": analysis}
 
         config = {"api_key": "k", "base_url": "https://example.invalid", "model": "chat", "dimensions": 1}
         return Embedding(), Vectors(), Repository(), Chat(), config, Token()
 
-    def test_search_uses_ai_weighted_temporary_confidence(self):
-        fixtures = self._search_fixtures([{"block_id": "a", "ai_score": 0.9, "display": True}])
+    def test_search_uses_multidimensional_support(self):
+        fixtures = self._search_fixtures([{"block_id": "a", "relevance": .9, "direct_support": .9, "completeness": .9, "structural_consistency": .9, "display": True}])
 
         import asyncio
         payload = asyncio.run(search(fixtures[0], fixtures[1], fixtures[2], "v1", "问题",
                                      fixtures[4], fixtures[5], fixtures[3], fixtures[4]))
-        self.assertEqual(payload["score_mode"], "ai_weighted")
-        self.assertAlmostEqual(payload["confidence_scores"]["a"], 0.7 * 0.9 + 0.3 * 0.9)
+        self.assertEqual(payload["score_mode"], "full")
+        self.assertAlmostEqual(payload["confidence_scores"]["a"], .95 * .9 + .05)
 
     def test_search_ai_failure_uses_raw_vector_confidence(self):
         fixtures = self._search_fixtures([])
@@ -54,7 +54,8 @@ class EvidenceRankingTests(unittest.TestCase):
         payload = asyncio.run(search(fixtures[0], fixtures[1], fixtures[2], "v1", "问题",
                                      fixtures[4], fixtures[5], fixtures[3], fixtures[4]))
         self.assertEqual(payload["score_mode"], "vector_fallback")
-        self.assertAlmostEqual(payload["confidence_scores"]["a"], 0.9)
+        self.assertEqual(payload["confidence_scores"], {})
+        self.assertAlmostEqual(payload["scores"]["a"], 0.9)
 
     def test_vector_score_is_normalized_to_zero_one(self):
         self.assertEqual(_normalized_vector_score(-1), 0.0)

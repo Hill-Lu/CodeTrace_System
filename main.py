@@ -921,6 +921,9 @@ class CodeLensWindow(QMainWindow):
             self._import_progress(*payload)
         elif name == "progress" and kind == "embedding":
             self._embedding_progress(payload)
+        elif name == "stage" and kind == "answer":
+            self.chat_panel.update_stage(payload)
+            self.statusBar().showMessage(payload)
 
     def _task_result(self, kind, status, payload):
         if kind == "connection":
@@ -1076,7 +1079,6 @@ class CodeLensWindow(QMainWindow):
             "model": self.settings.value("embedding/model", "text-embedding-v4").strip() or "text-embedding-v4",
             "dimensions": self.settings.value("embedding/dimensions", "1024").strip() or "1024",
             "batch_size": self.settings.value("embedding/batch_size", "10").strip() or "10",
-            "top_k": self.settings.value("embedding/top_k", "8").strip() or "8",
         }
 
     def maybe_show_guide(self) -> None:
@@ -1255,7 +1257,7 @@ class CodeLensWindow(QMainWindow):
         chat_cfg = self._chat_config()
         self.tasks.start("search", lambda token, emit: workflows.search(
             self.embedding_service, self.vector_service, self.repository, version_id, question, cfg, token,
-            self.chat_service, chat_cfg))
+            self.chat_service, chat_cfg, self.chat_panel.analysis_mode()))
 
     def _search_finished(self, payload):
         rows, scores = payload["rows"], payload["scores"]
@@ -1263,10 +1265,10 @@ class CodeLensWindow(QMainWindow):
         score_mode = payload.get("score_mode", "vector_fallback")
         self._show_search_results(rows, scores, confidence, score_mode)
         if rows:
-            if score_mode == "ai_weighted":
-                note = "AI 证据评分已应用：AI 70% + 向量 30%，结果按临时可信度排序。"
+            if score_mode == "full":
+                note = "已应用与问答一致的多维证据支持度；评分缺失项留空，不以向量分代替。"
             else:
-                note = "AI 证据评分不可用，临时可信度使用原始向量相似度。"
+                note = "AI 证据评分不可用，结果只按向量相关性排序。"
             self.chat_panel.add_note(note)
             self.chat_panel.add_evidence(
                 self._evidence_items(rows, scores, confidence, payload.get("analyses")),
@@ -1306,6 +1308,9 @@ class CodeLensWindow(QMainWindow):
                 "final_score": float(confidence.get(row["chunk_id"], scores.get(row["chunk_id"], 0.0))),
                 "vector_score": float(scores.get(row["chunk_id"], 0.0)),
                 "ai_score": analyses.get(row["chunk_id"], {}).get("ai_score"),
+                "evidence_role": analyses.get(row["chunk_id"], {}).get("evidence_role"),
+                "evidence_points": analyses.get(row["chunk_id"], {}).get("evidence_points", []),
+                "limitations": analyses.get(row["chunk_id"], {}).get("limitations", ""),
                 "reason": analyses.get(row["chunk_id"], {}).get("reason", ""),
                 "absolute_path": row["absolute_path"],
             })
@@ -1314,8 +1319,11 @@ class CodeLensWindow(QMainWindow):
     def _set_temporary_confidence(self, scores: dict[str, float], mode: str) -> None:
         self._temporary_confidence_scores = dict(scores)
         self._temporary_score_mode = mode
-        self.chunk_table.setColumnCount(9)
-        labels = ["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源", "相似度", "可信度"]
+        has_support = mode in {"full", "unverified", "ai_weighted"}
+        self.chunk_table.setColumnCount(9 if has_support else 8)
+        labels = ["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源", "向量相关性"]
+        if has_support:
+            labels.append("证据支持度" if mode in {"full", "unverified"} else "临时证据分")
         self.chunk_table.setHorizontalHeaderLabels(labels)
 
     def _clear_temporary_confidence(self) -> None:
@@ -1345,13 +1353,14 @@ class CodeLensWindow(QMainWindow):
                 "end_line": row["end_line"],
                 "parse_mode": row["parse_mode"],
                 "score": float(scores.get(row["chunk_id"], 0.0)),
-                "confidence": float((confidence or scores).get(row["chunk_id"], 0.0)),
+                "confidence": (confidence if confidence is not None else scores).get(row["chunk_id"]),
                 "absolute_path": row["absolute_path"],
             }
             for row in rows
         ])
-        # 搜索结果按临时可信度从高到低排列。
-        self.chunk_table.sortItems(8, Qt.SortOrder.DescendingOrder)
+        # 有证据评估时按支持度排序，否则只按向量相关性排序。
+        self.chunk_table.sortItems(8 if self.chunk_table.columnCount() > 8 else 7,
+                                   Qt.SortOrder.DescendingOrder)
 
     def _fill_chunk_table(self, records: list[dict]) -> None:
         """统一填充 AST 表格；填充期间关闭排序和信号，避免行序跳动和误触发定位。"""
@@ -1558,7 +1567,8 @@ class CodeLensWindow(QMainWindow):
         self.statusBar().showMessage("正在检索代码并生成带引用的回答…")
         self.tasks.start("answer", lambda token, emit: workflows.answer(
             self.embedding_service, self.vector_service, self.repository, self.chat_service,
-            version_id, question, embedding_config, chat_config, token, emit))
+            version_id, question, embedding_config, chat_config, token, emit,
+            self.chat_panel.analysis_mode()))
 
     def _answer_delta(self, text: str) -> None:
         self.chat_panel.append_stream(text)
@@ -1577,11 +1587,16 @@ class CodeLensWindow(QMainWindow):
             return
         conversation_id = self.current_conversation_id or str(uuid4())
         now = datetime.now(timezone.utc).isoformat()
-        level, reason = evidence_level(payload["average_score"])
+        reliability = payload.get("reliability")
+        no_code_evidence = payload.get("score_mode") == "no_code_evidence"
+        level = "不适用" if no_code_evidence else reliability["level"] if reliability else "待核验"
+        reason = ("未使用代码证据，回答不进行源码可靠度评分" if no_code_evidence else
+                  "回答可靠度反映源码证据支持程度" if reliability else "核验未完成，不显示可靠度")
         try:
             self.repository.save_completed_answer(
                 conversation_id, self.current_project_id, payload["question"], payload["answer"],
-                payload["evidence"], payload["average_score"], level, reason, now,
+                payload["evidence"], reliability["score"] if reliability else None,
+                level, reason, now, payload,
             )
         except Exception as exc:
             self.chat_panel.fail_stream(f"回答已生成，但保存失败（{type(exc).__name__}），请重新提问")
@@ -1595,32 +1610,42 @@ class CodeLensWindow(QMainWindow):
         )
         evidence_mode = payload.get("evidence_mode", "normal")
         candidate_count = len(payload.get("rows", []))
+        stats = payload.get("retrieval_stats", {})
         if payload.get("ai_available"):
             analysis_note = (
-                f"证据分析：本次分析了 {candidate_count} 个候选代码块，"
-                f"AI 筛选出 {payload.get('ai_selected_count', 0)} 个，"
-                f"最终展示 {payload.get('displayed_count', 0)} 个。"
+                f"项目代码块 {stats.get('total_chunks', 0):,} · "
+                f"向量初选 {stats.get('vector_initial', 0)} · 精确匹配 {stats.get('exact_matches', 0)} · "
+                f"关系补充 {stats.get('relation_added', 0)} · 去重后 {candidate_count} · "
+                f"详细评估 {payload.get('assessment_stats', {}).get('evaluated', 0)} · "
+                f"评估失败 {payload.get('assessment_stats', {}).get('failed', 0)} · "
+                f"最终引用 {payload.get('displayed_count', 0)}。"
             )
         else:
-            analysis_note = "证据分析：AI 评分不可用，本次可信度使用向量相似度作为降级依据。"
-        if evidence_mode == "low_confidence":
+            analysis_note = "证据评估不可用，按向量相关性选择代码；不计算回答可靠度。"
+        if no_code_evidence:
+            analysis_note = (f"本次检索 {candidate_count} 个候选代码块，未选出相关证据。"
+                             if candidate_count else "本次没有检索到代码证据。")
+            self.chat_panel.finish_stream(payload["answer"], None, "", None, analysis_note)
+        elif evidence_mode == "low_confidence":
             analysis_note += " 候选代码与当前问题关联度较低，因此未显示代码引用。"
             self.chat_panel.finish_stream(payload["answer"], None, "", None, analysis_note)
         else:
-            self.chat_panel.finish_stream(
-                payload["answer"], level, reason, payload["average_score"], analysis_note,
-            )
+            self.chat_panel.finish_stream(payload["answer"], None, "", None, analysis_note)
         rows_by_chunk = {row["chunk_id"]: dict(row) for row in payload["rows"]}
         items = []
         for item in payload["evidence"]:
             entry = dict(item)
             entry["absolute_path"] = rows_by_chunk.get(item["chunk_id"], {}).get("absolute_path", "")
             items.append(entry)
+        self.chat_panel.add_reliability(reliability, payload.get("retrieval_stats", {}),
+                                        payload.get("score_mode", "unverified"), payload["question"], items)
         self.chat_panel.add_evidence(items)
         self.chat_panel.scroll_to_bottom()
-        if payload.get("ai_available"):
+        if no_code_evidence:
+            self.statusBar().showMessage("对话已完成并保存 · 代码证据相关性低，未附加代码引用")
+        elif payload.get("ai_available"):
             self.statusBar().showMessage(
-                f"问答完成：AST 候选 8，AI 筛选 {payload.get('ai_selected_count', 0)}，"
+                f"问答完成：AST 候选 {candidate_count}，AI 筛选 {payload.get('ai_selected_count', 0)}，"
                 f"展示 {payload.get('displayed_count', 0)} 个代码块"
             )
         else:
