@@ -53,10 +53,11 @@ QPushButton { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @accent
 QPushButton:hover { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @accent_hover, stop:1 @accent_hover); }
 QPushButton:pressed { background: @accent_hover; }
 QPushButton:disabled { background: @border; color: @on_accent; }
-#ghostButton { background: @raised; color: @muted; border: 1px solid @border; font-weight: 500; }
-#ghostButton:hover { background: @hover; color: @accent_hover; border-color: @hover; }
-#ghostButton:pressed { background: @hover; }
-#ghostButton:disabled { background: @raised; color: @muted; border-color: @border; }
+#evidenceToggle { text-align: left; }
+#ghostButton, #evidenceToggle { background: @raised; color: @muted; border: 1px solid @border; font-weight: 500; }
+#ghostButton:hover, #evidenceToggle:hover { background: @hover; color: @accent_hover; border-color: @hover; }
+#ghostButton:pressed, #evidenceToggle:pressed { background: @hover; }
+#ghostButton:disabled, #evidenceToggle:disabled { background: @raised; color: @muted; border-color: @border; }
 
 /* ---------- 分隔条与滚动条 ---------- */
 #mainSplitter::handle { background: @border; width: 3px; margin: 0; border-radius: 0; }

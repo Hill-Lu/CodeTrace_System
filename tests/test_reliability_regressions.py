@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
@@ -68,6 +69,153 @@ class ReliabilityRegressions(unittest.TestCase):
         self.assertEqual(result["aspects"][0]["evidence_status"], "insufficient")
         self.assertEqual(result["coverage_score"], 0)
         self.assertIn("尚缺少", result["aspects"][0]["missing_reason"])
+
+    def test_calibration_compatibility_retry_and_atomic_validation(self):
+        class Chat:
+            def __init__(self): self.calls = 0
+            async def json_completion(self, *args):
+                self.calls += 1
+                if self.calls == 1: return "格式不完整"
+                return '以下为校准结果：[{"block_id":"0","rank":"1","evidence_role":"direct"},{"block_id":"1","rank":2,"evidence_role":"supporting"}]'
+        original = {str(i): {"evidence_score": .8, "evidence_role": "context", "reason": "依据"} for i in range(2)}
+        chat = Chat()
+        result = asyncio.run(EvidenceAssessmentService(chat).calibrate(fallback_query_plan("问题"), rows(2), original, CONFIG))
+        self.assertEqual(chat.calls, 2)
+        self.assertEqual(result["0"]["calibrated_rank"], 1)
+        self.assertNotIn("calibrated_rank", original["0"])
+        class Invalid:
+            async def json_completion(self, *args):
+                return {"items": [{"block_id": "0", "rank": 1, "evidence_role": "direct"},
+                                  {"block_id": "unknown", "rank": 2, "evidence_role": "direct"}]}
+        with self.assertRaises(ValueError):
+            asyncio.run(EvidenceAssessmentService(Invalid()).calibrate(fallback_query_plan("问题"), rows(2), original, CONFIG))
+        self.assertEqual(original["0"]["evidence_role"], "context")
+
+    def test_sixteen_evidence_cards_start_collapsed(self):
+        from ui.chat_panel import EvidenceCard
+        app = QApplication.instance() or QApplication([])
+        panel = ChatPanel()
+        panel.add_evidence([dict(number=i, path="a.py", symbol="run", start_line=1, end_line=2) for i in range(1,17)])
+        group = panel.findChild(QPushButton)
+        toggle = next(b for b in panel.findChildren(QPushButton) if b.text().startswith("代码证据"))
+        cards = panel.findChildren(EvidenceCard)
+        self.assertEqual(len(cards),16)
+        self.assertTrue(all(card.isHidden() for card in cards))
+        toggle.click()
+        buttons = panel.findChildren(QPushButton, "evidenceToggle")
+        buttons[0].click()
+        self.assertFalse(cards[0].isHidden())
+        buttons[1].click()
+        self.assertTrue(cards[0].isHidden())
+        self.assertFalse(cards[1].isHidden())
+        self.assertTrue(buttons[1].isChecked())
+        buttons[1].click()
+        self.assertTrue(cards[1].isHidden())
+        panel.close()
+
+    def test_evidence_list_expands_to_chat_width_and_wraps(self):
+        from PySide6.QtWidgets import QWidget
+        app = QApplication.instance() or QApplication([])
+        panel = ChatPanel()
+        panel.resize(1000, 800)
+        panel.add_evidence([dict(number=1, path="src/main/java/" + "long_directory/" * 8 + "UserController.java",
+                                 symbol="getUserInformationWithLongMethodName" * 3, start_line=1, end_line=90)])
+        panel.show()
+        for _ in range(5): app.processEvents()
+        toggle = next(b for b in panel.findChildren(QPushButton) if b.text().startswith("代码证据"))
+        toggle.click()
+        for _ in range(5): app.processEvents()
+        group = panel.findChild(QWidget, "evidenceGroup")
+        self.assertEqual(group.x(), 0)
+        wide = group.width()
+        self.assertGreater(wide, panel.scroll.viewport().width() * .75)
+        panel.findChild(QPushButton, "evidenceToggle").click()
+        for _ in range(5): app.processEvents()
+        panel.resize(460, 800)
+        for _ in range(10): app.processEvents()
+        self.assertEqual(group.x(), 0)
+        self.assertLess(group.width(), wide)
+        self.assertLessEqual(group.width(), panel.scroll.viewport().width())
+        self.assertEqual(panel.scroll.horizontalScrollBar().maximum(), 0)
+        button = panel.findChild(QPushButton, "evidenceToggle")
+        self.assertTrue(button.text().startswith("[1]"))
+        self.assertIn("UserController.java", button.toolTip())
+        self.assertTrue(all(label.wordWrap() for label in group.findChildren(QLabel) if label.objectName() == "mutedLabel"))
+        panel.close()
+
+    def test_progress_updates_width_and_evidence_heading_counts_roles(self):
+        from ui.chat_panel import ProgressBubble
+        app = QApplication.instance() or QApplication([])
+        panel = ChatPanel(); panel.resize(600, 800); panel.show()
+        panel.set_busy(True, "分析问题")
+        for _ in range(5): app.processEvents()
+        panel.update_stage("分批评估证据 · 第 2/3 批")
+        for _ in range(5): app.processEvents()
+        bubble = panel.findChild(ProgressBubble)
+        self.assertNotIn("③", bubble.label.text())
+        self.assertGreaterEqual(bubble.label.width(), bubble.label.fontMetrics().horizontalAdvance(bubble.label.text()))
+        panel.add_evidence([dict(number=i, path="a.py", symbol="f", start_line=1, end_line=2, evidence_role=role)
+                            for i, role in enumerate(["direct", "direct", "supporting", "context", None],1)])
+        heading = next(b for b in panel.findChildren(QPushButton) if b.text().startswith("代码证据"))
+        for text in ("直接证据 2 个", "间接证据 2 个", "未评估 1 个"):
+            self.assertIn(text, heading.text())
+        heading.click()
+        self.assertTrue(heading.text().endswith("收起"))
+        panel.close()
+
+    def test_progress_bubble_grows_and_shrinks_to_current_text(self):
+        from ui.chat_panel import ProgressBubble
+        app = QApplication.instance() or QApplication([])
+        panel = ChatPanel(); panel.resize(700, 800); panel.show()
+        panel.set_busy(True, "分析问题")
+        for _ in range(5): app.processEvents()
+        bubble = panel.findChild(ProgressBubble)
+        widths = []
+        for text in ("分析问题", "分批评估证据 · 第 2/3 批", "生成回答"):
+            panel.update_stage(text)
+            for _ in range(5): app.processEvents()
+            widths.append(bubble.width())
+            self.assertGreaterEqual(bubble.label.width(), bubble.label.fontMetrics().horizontalAdvance(text))
+            self.assertLessEqual(bubble.label.width() - bubble.label.fontMetrics().horizontalAdvance(text), 4)
+        self.assertLess(widths[0], widths[1])
+        self.assertLess(widths[2], widths[1])
+        self.assertLess(widths[0], 220)
+        panel.close()
+
+    def test_stream_scroll_distinguishes_layout_from_user_and_preserves_finish(self):
+        from PySide6.QtWidgets import QAbstractSlider
+        app = QApplication.instance() or QApplication([])
+        panel = ChatPanel(); panel.resize(650, 500); panel.show()
+        def settle():
+            for _ in range(12): app.processEvents()
+        panel.scroll_to_bottom()
+        panel.append_stream("回答段落。\n\n" * 80); panel._flush_stream(); settle()
+        bar = panel.scroll.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+        # 非用户来源的位置变化不能关闭跟随。
+        bar.setValue(bar.value() - 30)
+        self.assertTrue(panel._follow_latest)
+        panel.append_stream("新增正文。\n\n" * 5); panel._flush_stream(); settle()
+        self.assertEqual(bar.value(), bar.maximum())
+        # 用户主动上翻后，新 token 不应把视口抢回底部。
+        bar.triggerAction(QAbstractSlider.SliderAction.SliderPageStepSub)
+        settle(); position = bar.value()
+        self.assertFalse(panel._follow_latest)
+        panel.append_stream("继续正文。\n\n" * 5); panel._flush_stream(); settle()
+        self.assertEqual(bar.value(), position)
+        # 用户滚回底部可恢复跟随。
+        bar.triggerAction(QAbstractSlider.SliderAction.SliderToMaximum); settle()
+        self.assertTrue(panel._follow_latest)
+        panel.append_stream("最后正文。\n\n"); panel._flush_stream(); settle()
+        position = bar.value()
+        panel.finish_stream("回答段落。\n\n" * 100, None, "", None, "评分信息")
+        panel.add_evidence([dict(number=1, path="a.py", symbol="f", start_line=1, end_line=2)])
+        settle()
+        self.assertFalse(panel._follow_latest)
+        self.assertEqual(bar.value(), position)
+        self.assertLess(bar.value(), bar.maximum())
+        panel.close()
 
     def test_failed_middle_batch_keeps_other_batches(self):
         class Chat:
@@ -144,11 +292,12 @@ class ReliabilityRegressions(unittest.TestCase):
             panel.add_reliability(result, {"final_evidence": 1}, "full", "问题", [{
                 "number": 1, "path": name, "symbol": "run", "absolute_path": name,
                 "start_line": 1, "end_line": 2, "evidence_role": "direct", "reason": "函数声明"}])
-        buttons = [button for button in panel.findChildren(QPushButton) if button.text() == "定位本回答的直接证据"]
-        buttons[0].click()
-        self.assertEqual(emitted[-1]["path"], "old.py")
+        links = panel.findChildren(QLabel, "evidenceLinks")
+        with patch.object(panel, "_show_evidence_details") as detail:
+            links[0].linkActivated.emit("1")
+            self.assertEqual(detail.call_args.args[0]["path"], "old.py")
         labels = " ".join(label.text() for label in panel.findChildren(QLabel))
-        for text in ("已解答 1 个", "部分解答 1 个", "要点 1 · 文件位置", "要点 2 · 异常处理", "缺少服务层", "依据 [1]"):
+        for text in ("已解答 1 个", "部分解答 1 个", "要点 1 · 文件位置", "要点 2 · 异常处理", "缺少服务层", "[1]"):
             self.assertIn(text, labels)
         titles = [label.text() for label in panel.findChildren(QLabel) if label.text().startswith("要点 ")]
         self.assertLess(titles.index("要点 4 · 全局配置"), titles.index("要点 3 · 权限校验"))

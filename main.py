@@ -1600,7 +1600,6 @@ class CodeLensWindow(QMainWindow):
             )
         except Exception as exc:
             self.chat_panel.fail_stream(f"回答已生成，但保存失败（{type(exc).__name__}），请重新提问")
-            self.chat_panel.scroll_to_bottom()
             self.statusBar().showMessage("回答保存失败，未写入问答记录")
             return
         self.current_conversation_id = conversation_id
@@ -1622,6 +1621,8 @@ class CodeLensWindow(QMainWindow):
             )
         else:
             analysis_note = "证据评估不可用，按向量相关性选择代码；不计算回答可靠度。"
+        if payload.get("assessment_stats", {}).get("calibration_fallback"):
+            analysis_note += " 校准未完成，已沿用多维评分排序。"
         if no_code_evidence:
             analysis_note = (f"本次检索 {candidate_count} 个候选代码块，未选出相关证据。"
                              if candidate_count else "本次没有检索到代码证据。")

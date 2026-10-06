@@ -8,10 +8,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal, QEvent
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
+    QDialog,
+    QMenu,
     QComboBox,
     QHBoxLayout,
     QLabel,
@@ -31,6 +33,24 @@ from .theme import ACCENT, current_colors, set_tone
 
 ASK_BUTTON_TEXT = "问答并引用"
 BUSY_BUTTON_TEXT = "回答生成中…"
+
+class _EvidenceToggle(QPushButton):
+    """保留单行按钮样式，窄窗口只省略尾部，完整信息保留在悬停提示中。"""
+    def __init__(self, text, tooltip):
+        super().__init__(text)
+        self._full_text = text
+        self.setObjectName("evidenceToggle")
+        self.setToolTip(tooltip)
+        self.setAccessibleName(text)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setCheckable(True)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.setText(self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight,
+                                                   max(1, self.width() - 32)))
+
 
 class _MarkdownView(QTextBrowser):
     """只读、按内容自动撑高、不抢滚轮的 Markdown 视图。"""
@@ -197,8 +217,10 @@ class ProgressBubble(QFrame):
         """等待提示保持紧凑，并在窄窗口中自动收缩。"""
         margins = self.layout().contentsMargins()
         text_width = self.label.fontMetrics().horizontalAdvance(self.label.text())
-        natural = text_width + margins.left() + margins.right() + self.spinner.width() + self.layout().spacing()
-        return max(160, min(maximum, max(220, natural)))
+        # 不设置最小气泡宽度：短阶段提示也应立即收缩。
+        natural = (text_width + margins.left() + margins.right() + self.spinner.width()
+                   + self.layout().spacing() + 2 * self.frameWidth() + 2)
+        return min(maximum, natural)
 
 
 class _Spinner(QWidget):
@@ -321,6 +343,7 @@ class EvidenceCard(QFrame):
         head.addWidget(badge)
         symbol = QLabel(item.get("symbol") or "未命名")
         symbol.setObjectName("evidenceSymbol")
+        symbol.setWordWrap(True)
         symbol.setMinimumWidth(0)
         head.addWidget(symbol, 1)
         if ai_score is not None:
@@ -331,6 +354,7 @@ class EvidenceCard(QFrame):
         else:
             score_label = QLabel(f"相似度 {score:.4f}")
         score_label.setObjectName("evidenceScore")
+        score_label.setWordWrap(True)
         score_label.setMinimumWidth(0)
         score_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         head.addWidget(score_label)
@@ -446,7 +470,10 @@ class ChatPanel(QWidget):
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.verticalScrollBar().rangeChanged.connect(self._on_scroll_range_changed)
-        self.scroll.verticalScrollBar().valueChanged.connect(self._on_scroll_value_changed)
+        self.scroll.verticalScrollBar().actionTriggered.connect(self._on_user_scroll_action)
+        self.scroll.verticalScrollBar().sliderPressed.connect(self._pause_following)
+        self.scroll.verticalScrollBar().sliderReleased.connect(self._resume_if_at_bottom)
+        self.scroll.viewport().installEventFilter(self)
         self.feed = QWidget()
         self.feed.setObjectName("chatFeed")
         self.feed_layout = QVBoxLayout(self.feed)
@@ -500,13 +527,15 @@ class ChatPanel(QWidget):
         return self.mode_selector.currentData() or "standard"
 
     def update_stage(self, text: str) -> None:
+        text = text.lstrip("①②③④⑤⑥ ")
         if self._busy_row is not None:
             bubble = self._busy_row.findChild(ProgressBubble)
             if bubble is not None:
                 bubble.label.setText(text)
+                self._apply_widths()
         # 回答文本流结束后还要核验覆盖度并整理最终引用。此时旧的进度气泡
         # 已被回答气泡替换，因此需要同步更新回答底部的阶段提示。
-        if self._stream_label is not None and text.startswith("⑥"):
+        if self._stream_label is not None and text.startswith("核验"):
             self._stream_label.setText("正在生成证据…")
             self._scroll_to_bottom()
 
@@ -572,16 +601,13 @@ class ChatPanel(QWidget):
                 label(f"要点 {index} · {item['text']}", inner)
                 references = [evidence_by_number[n] for n in item.get("supporting_evidence", []) if n in evidence_by_number]
                 if references:
-                    for entry in references:
-                        reason = entry.get("reason") or "该证据参与本要点核验"
-                        label(f"依据 [{entry['number']}]：{reason}", inner, muted=True)
-                        button = QPushButton(f"查看证据 [{entry['number']}] · {entry.get('symbol', '源码')}")
-                        button.setObjectName("ghostButton")
-                        button.setMinimumWidth(0)
-                        button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-                        button.setToolTip(f"{entry.get('path', '')}:{entry.get('start_line', '')}-{entry.get('end_line', '')}")
-                        button.clicked.connect(lambda _checked=False, payload=entry: self.evidence_activated.emit(payload))
-                        inner.addWidget(button)
+                    links = QLabel(" ".join(f'<a href="{entry["number"]}">[{entry["number"]}]</a>' for entry in references))
+                    links.setWordWrap(True)
+                    links.setObjectName("evidenceLinks")
+                    links.setToolTip("点击编号查看证据详情")
+                    links.linkActivated.connect(lambda number, entries=evidence_by_number:
+                        self._show_evidence_details(entries[int(number)]))
+                    inner.addWidget(links)
                 if item.get("evidence_warning"):
                     label("证据说明：" + item["evidence_warning"], inner, muted=True)
                 if state != "covered":
@@ -607,23 +633,20 @@ class ChatPanel(QWidget):
         layout.addWidget(details_button)
         layout.addWidget(details)
         label("可靠度反映本次源码证据的支持程度，不是答案正确的概率。", muted=True)
-        direct = next((entry for entry in evidence_by_number.values() if entry.get("evidence_role") == "direct"), None)
-        if direct:
-            locate = QPushButton("定位本回答的直接证据")
-            locate.setObjectName("ghostButton")
-            locate.clicked.connect(lambda _checked=False, payload=direct: self.evidence_activated.emit(payload))
-            layout.addWidget(locate)
         missing = [item["text"] for item in aspects if answer_status(item) != "covered" or item.get("evidence_status") == "insufficient"]
         if missing:
-            for text, prompt in (
-                ("继续补充解答与证据", "请进一步检索并解释：" + "；".join(missing)),
-                ("查看调用链", "请结合调用关系分析：" + question),
-                ("重新生成详细回答", "请完整回答并核对每个问题要点：" + question),
-            ):
-                button = QPushButton(text)
-                button.setObjectName("ghostButton")
-                button.clicked.connect(lambda _checked=False, text=prompt: self._prepare_followup(text))
-                layout.addWidget(button)
+            button = QPushButton("继续补充解答与证据")
+            button.setObjectName("ghostButton")
+            button.clicked.connect(lambda: self._prepare_followup("请进一步检索并解释：" + "；".join(missing)))
+            layout.addWidget(button)
+        more = QPushButton("更多操作")
+        more.setObjectName("ghostButton")
+        menu = QMenu(more)
+        for text, prompt in (("查看调用链", "请结合调用关系分析：" + question),
+                             ("重新生成详细回答", "请完整回答并核对每个问题要点：" + question)):
+            menu.addAction(text).triggered.connect(lambda _checked=False, text=prompt: self._prepare_followup(text))
+        more.setMenu(menu)
+        layout.addWidget(more)
         if host is not None:
             host._layout.addWidget(card)
         else:
@@ -694,6 +717,8 @@ class ChatPanel(QWidget):
     def finish_stream(self, text: str, level: str | None, reason: str, score: float | None,
                       analysis_note: str = "") -> None:
         self._stream_timer.stop()
+        # 结束后追加评分和证据只更新内容，保留用户当前阅读位置。
+        self._follow_latest = False
         if self._stream_bubble is None:
             self.add_assistant(text, level, reason, score, analysis_note)
         else:
@@ -780,17 +805,73 @@ class ChatPanel(QWidget):
             return
         group = QWidget()
         group.setObjectName("evidenceGroup")
+        group.setMinimumWidth(0)
+        group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         layout = QVBoxLayout(group)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
-        heading = QLabel(title)
-        heading.setObjectName("mutedLabel")
+        direct = sum(item.get("evidence_role") == "direct" for item in items)
+        indirect = sum(item.get("evidence_role") in {"supporting", "context"} for item in items)
+        low = sum(item.get("evidence_role") == "irrelevant" for item in items)
+        unknown = len(items) - direct - indirect - low
+        summary = f"代码证据 · 直接证据 {direct} 个 · 间接证据 {indirect} 个"
+        if low:
+            summary += f" · 低相关 {low} 个"
+        if unknown:
+            summary += f" · 未评估 {unknown} 个"
+        heading = QPushButton(summary + " · 展开")
+        heading.setToolTip(f"共 {len(items)} 个代码块；间接证据包括辅助证据和上下文证据。")
+        heading.setObjectName("ghostButton")
+        heading.setCheckable(True)
         layout.addWidget(heading)
+        listing = QWidget()
+        listing_layout = QVBoxLayout(listing)
+        listing_layout.setContentsMargins(0, 0, 0, 0)
+        details = []
         for item in items:
+            path = item.get("path", "")
+            filename = path.replace("\\", "/").rsplit("/", 1)[-1]
+            text = (f"[{item.get('number', '?')}] {item.get('symbol', '源码')} · "
+                    f"第 {item.get('start_line', '')}–{item.get('end_line', '')} 行 · {filename}")
+            row = _EvidenceToggle(text, text + "\n" + path)
+            listing_layout.addWidget(row)
             card = EvidenceCard(item)
             card.activated.connect(self.evidence_activated.emit)
-            layout.addWidget(card)
+            card.hide()
+            listing_layout.addWidget(card)
+            def expand(checked, chosen=card, button=row):
+                for other_button, other in details:
+                    if checked and other is not chosen:
+                        other_button.setChecked(False)
+                        other.hide()
+                chosen.setVisible(checked)
+            row.toggled.connect(expand)
+            details.append((row, card))
+        listing.hide()
+        heading.toggled.connect(listing.setVisible)
+        heading.toggled.connect(lambda opened: heading.setText(summary + " · " + ("收起" if opened else "展开")))
+        layout.addWidget(listing)
         self._add_row(group, False)
+
+    def _show_evidence_details(self, item):
+        """编号只打开详情；源码定位在详情内统一执行。"""
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"证据 [{item.get('number', '?')}] · {item.get('symbol', '源码')}")
+        dialog.resize(520, 360)
+        layout = QVBoxLayout(dialog)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        card = EvidenceCard(item)
+        def locate(payload):
+            self.evidence_activated.emit(payload)
+            dialog.accept()
+        card.activated.connect(locate)
+        scroll.setWidget(card)
+        layout.addWidget(scroll)
+        button = QPushButton("定位源码")
+        button.clicked.connect(lambda: locate(dict(item)))
+        layout.addWidget(button)
+        dialog.exec()
 
     # ---------------------------------------------------------------- 内部实现
 
@@ -833,8 +914,8 @@ class ChatPanel(QWidget):
                 reply_layout.addWidget(widget)
                 layout.addWidget(reply_group)
             else:
-                layout.addWidget(widget)
-            layout.addStretch(1)
+                layout.addWidget(widget, 82 if widget.objectName() == "evidenceGroup" else 0)
+            layout.addStretch(18 if widget.objectName() == "evidenceGroup" else 1)
         self._rows.append(row)
         self._sized_widgets.append(widget)
         self.feed_layout.insertWidget(self.feed_layout.count() - 1, row)
@@ -895,8 +976,8 @@ class ChatPanel(QWidget):
                 # narrow panels do not retain a stale, oversized body height.
                 QTimer.singleShot(0, widget.body._sync_height)
             elif isinstance(widget, ProgressBubble):
-                progress_limit = max(160, min(available, int(available * 0.6)))
-                widget.setMaximumWidth(widget.preferred_width(progress_limit))
+                progress_limit = max(1, int(available * 0.9))
+                widget.setFixedWidth(min(progress_limit, widget.preferred_width(progress_limit)))
             else:
                 widget.setMaximumWidth(assistant_width)
 
@@ -926,12 +1007,26 @@ class ChatPanel(QWidget):
     def _on_scroll_range_changed(self, _minimum: int, _maximum: int) -> None:
         self._request_scroll()
 
-    def _on_scroll_value_changed(self, value: int) -> None:
-        if self._setting_scroll:
-            return
+    def _pause_following(self):
+        self._follow_latest = False
+
+    def _resume_if_at_bottom(self):
         bar = self.scroll.verticalScrollBar()
-        if value < bar.maximum() - 4:
-            self._follow_latest = False
+        self._follow_latest = bar.value() >= bar.maximum() - 4
+
+    def _on_user_scroll_action(self, _action):
+        # actionTriggered 来自滚轮、键盘或滚动条操作；布局变化不触发它。
+        bar = self.scroll.verticalScrollBar()
+        self._follow_latest = bar.sliderPosition() >= bar.maximum() - 4
+
+    def eventFilter(self, watched, event):
+        if watched is self.scroll.viewport() and event.type() == QEvent.Type.Wheel:
+            delta = event.angleDelta().y() or event.pixelDelta().y()
+            if delta:
+                self._pause_following()
+                if delta < 0:
+                    QTimer.singleShot(0, self._resume_if_at_bottom)
+        return super().eventFilter(watched, event)
 
     def scroll_to_bottom(self) -> None:
         """将对话视图滚动到当前消息流末尾。"""
@@ -941,3 +1036,5 @@ class ChatPanel(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         super().resizeEvent(event)
         self._apply_widths()
+        # 滚动区在父级 resizeEvent 之后才完成尺寸分配。
+        QTimer.singleShot(0, self._apply_widths)

@@ -29,7 +29,13 @@ def is_context_overflow(exc: Exception) -> bool:
 def parse_json(content: str) -> dict:
     content = content.strip()
     content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.I | re.S).strip()
-    value = json.loads(content)
+    # 兼容代码围栏、JSON 前后说明及直接返回 items 数组；不执行返回文本。
+    start = re.search(r"[\[{]", content)
+    if start is None:
+        raise ValueError("模型未返回 JSON 数据")
+    value, _ = json.JSONDecoder().raw_decode(content[start.start():])
+    if isinstance(value, list):
+        value = {"items": value}
     if not isinstance(value, dict):
         raise ValueError("模型未返回 JSON 对象")
     return value
@@ -119,7 +125,7 @@ class EvidenceAssessmentService:
             if token:
                 token.check()
             if emit:
-                emit("stage", f"③ 分批评估证据 · 第 {number}/{total} 批")
+                emit("stage", f"分批评估证据 · 第 {number}/{total} 批")
             await self._assess_batch(question, plan, batch, config, assessed, stats, token)
         if self.repository and assessed:
             next_budget = max(1000, budget // 2) if stats["overflow_retries"] else budget
@@ -204,19 +210,42 @@ class EvidenceAssessmentService:
                     "symbol": row["symbol_name"], "role": assessments[row["chunk_id"]]["evidence_role"],
                     "score": assessments[row["chunk_id"]]["evidence_score"],
                     "reason": assessments[row["chunk_id"]]["reason"]} for row in leaders]
-        data = await self._request("统一比较各批次证据。仅返回 JSON items 数组，每项包含原 block_id、"
-                                   "rank(从 1 开始) 和 evidence_role。不可修改源码或 ID。",
-                                   {"aspects": [item.text for item in plan.aspects], "items": summary}, config)
-        valid = set(assessments)
-        for item in data.get("items", []):
-            if not isinstance(item, dict) or item.get("block_id") not in valid:
-                continue
-            rank = item.get("rank")
-            if isinstance(rank, int) and 1 <= rank <= len(summary):
-                assessments[item["block_id"]]["calibrated_rank"] = rank
-            if item.get("evidence_role") in {"direct", "supporting", "context", "irrelevant"}:
-                assessments[item["block_id"]]["evidence_role"] = item["evidence_role"]
-        return assessments
+        system = ('统一比较各批次证据。只返回 JSON 对象，格式为 '
+                  '{"items":[{"block_id":"原始ID","rank":1,"evidence_role":"direct"}]}。'
+                  'rank 为不重复的正整数，角色只能为 direct/supporting/context/irrelevant。'
+                  '只能使用输入摘要中的 ID，不可修改源码。')
+        payload = {"aspects": [item.text for item in plan.aspects], "items": summary}
+        valid = {item["block_id"] for item in summary}
+        for attempt in range(2):
+            try:
+                data = await self._request(system, payload, config)
+                items = data.get("items")
+                if not isinstance(items, list) or not items:
+                    raise ValueError("校准缺少有效条目")
+                updates, ranks = {}, set()
+                for item in items:
+                    if not isinstance(item, dict):
+                        raise ValueError("校准条目格式无效")
+                    key = item.get("block_id")
+                    rank = item.get("rank")
+                    if isinstance(rank, str) and rank.strip().isdigit():
+                        rank = int(rank.strip())
+                    role = item.get("evidence_role")
+                    if (key not in valid or key in updates or type(rank) is not int
+                            or not 1 <= rank <= len(summary) or rank in ranks
+                            or role not in {"direct", "supporting", "context", "irrelevant"}):
+                        raise ValueError("校准 ID、排名或角色无效")
+                    updates[key] = {"calibrated_rank": rank, "evidence_role": role}
+                    ranks.add(rank)
+                # 全部验证后才更新副本，失败不污染原评分。
+                result = {key: dict(value) for key, value in assessments.items()}
+                for key, update in updates.items():
+                    result[key].update(update)
+                return result
+            except (ValueError, TypeError, AttributeError):
+                if attempt:
+                    raise ValueError("校准结构化输出未通过验证，保留原始多维评分") from None
+                system += " 上次输出格式未通过验证，请严格按示例返回完整 JSON，不加解释或 Markdown。"
 
     async def verify_answer(self, question: str, answer: str, plan: QueryPlan,
                             evidence: list[dict], config: dict) -> dict:

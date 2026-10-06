@@ -97,14 +97,14 @@ async def search(embedding, vectors, repository, version_id, question, config, t
 async def answer(embedding, vectors, repository, chat, version_id, question, embedding_config,
                  chat_config, token, emit, mode="standard"):
     assessor = EvidenceAssessmentService(chat, repository if hasattr(repository, "get_runtime_profile") else None)
-    emit("stage", "① 分析问题")
+    emit("stage", "分析问题")
     try:
         plan = await assessor.plan(question, chat_config)
     except Exception as exc:
         logger.warning("question planning unavailable: %s", type(exc).__name__)
         plan = fallback_query_plan(question)
     token.check()
-    emit("stage", "② 检索代码")
+    emit("stage", "检索代码")
     result = await RetrievalService(repository, vectors, embedding).retrieve(
         version_id, question, mode, embedding_config, plan, token)
     rows, scores = result["rows"], result["scores"]
@@ -122,11 +122,12 @@ async def answer(embedding, vectors, repository, chat, version_id, question, emb
     token.check()
     if ai_available and any(item.get("display") and item.get("evidence_role") != "irrelevant"
                             for item in analyses.values()):
-        emit("stage", "④ 统一校准")
+        emit("stage", "统一校准")
         try:
             analyses = await assessor.calibrate(plan, rows, analyses, chat_config)
         except Exception as exc:
-            logger.warning("calibration unavailable: %s", type(exc).__name__)
+            logger.warning("证据校准未完成，沿用多维评分排序（%s）", type(exc).__name__)
+            assessment_stats["calibration_fallback"] = True
     selected = _select_evidence(rows, analyses, scores, plan, mode, ai_available)
     # 无证据是正常的对话场景；仍调用 Chat，但不附加无关代码和虚构引用。
     no_code_evidence = not selected
@@ -152,7 +153,7 @@ async def answer(embedding, vectors, repository, chat, version_id, question, emb
                      "truncated": detail.get("truncated", False),
                      **{key: detail.get(key) for key in ("relevance", "direct_support",
                          "completeness", "structural_consistency")}})
-    emit("stage", "⑤ 生成回答")
+    emit("stage", "生成回答")
     parts = []
     async def stream_context(value):
         async with aclosing(chat.astream_answer(question, value, chat_config["api_key"],
@@ -181,7 +182,7 @@ async def answer(embedding, vectors, repository, chat, version_id, question, emb
     reliability = None
     score_mode = "no_code_evidence" if no_code_evidence else "vector_fallback" if not ai_available else "unverified"
     if ai_available and evidence:
-        emit("stage", "⑥ 核验覆盖度")
+        emit("stage", "核验覆盖度")
         try:
             verification = await assessor.verify_answer(question, answer_text, plan, evidence, chat_config)
             reliability = calculate_reliability(plan,
