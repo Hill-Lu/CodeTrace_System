@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS code_chunks (
     FOREIGN KEY(file_id) REFERENCES files(file_id) ON DELETE CASCADE
 );
 
--- 后续问答与证据功能预留表
+-- 问答消息、引用证据与证据评分
 CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY,
     project_id TEXT,
@@ -107,5 +107,18 @@ CREATE TABLE IF NOT EXISTS embeddings (
  FOREIGN KEY(index_id) REFERENCES vector_indexes(index_id) ON DELETE CASCADE,
  FOREIGN KEY(chunk_id) REFERENCES code_chunks(chunk_id) ON DELETE CASCADE
 );
+
+-- 可跨版本、跨应用启动复用的 Embedding 缓存。
+-- 缓存键由完整 Embedding 输入、模型、维度和文本版本共同确定，
+-- 不关联 chunk_id，避免项目版本删除时级联清除可复用向量。
+CREATE TABLE IF NOT EXISTS embedding_cache (
+ cache_key TEXT PRIMARY KEY, embedding_input_hash TEXT NOT NULL, model TEXT NOT NULL,
+ dimensions INTEGER NOT NULL, text_version INTEGER NOT NULL, vector_data BLOB NOT NULL,
+ vector_length INTEGER NOT NULL, created_at TEXT NOT NULL,
+ UNIQUE(embedding_input_hash, model, dimensions, text_version)
+);
+
 CREATE INDEX IF NOT EXISTS idx_files_version ON files(version_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_file ON code_chunks(file_id);
+CREATE INDEX IF NOT EXISTS idx_embedding_cache_lookup
+ ON embedding_cache(embedding_input_hash, model, dimensions, text_version);

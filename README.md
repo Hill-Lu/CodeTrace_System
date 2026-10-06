@@ -28,7 +28,7 @@
 - 自动创建 `vector_indexes` 和 `embeddings` 向量元数据表。
 - 预留对话、消息、证据、证据评分和设置表。
 - 启用外键约束，版本删除时级联清理关联记录。
-- 独立建库脚本位于 [docs/schema.sql](docs/schema.sql)。
+- 独立建库脚本位于 [docs/schema.sql](docs/schema.sql)，与运行时建库结构保持一致，并包含跨启动复用的 `embedding_cache` 向量缓存表。
 
 ### Embedding 与语义检索
 
@@ -148,7 +148,7 @@ ZIP 解压缓存默认位置：
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-当前测试集包含原有测试及 Embedding 缓存恢复、AI 证据排序、临时可信度、AST 分页和浮动进度面板回归测试，覆盖流式输出、任务互斥、主动停止、网络中断、安全退出、导入清理、索引回滚、主题切换和主要界面交互。
+当前测试集包含原有测试及 Embedding 缓存恢复、AI 证据排序、临时可信度、AST 分页和浮动进度面板回归测试，覆盖流式输出、任务互斥、主动停止、网络中断、安全退出、导入清理、索引回滚、主题切换和主要界面交互；另有建库脚本与运行时表结构的一致性校验，防止文档中的 `docs/schema.sql` 与实际建库结构脱节。
 
 ## 相关文件
 
