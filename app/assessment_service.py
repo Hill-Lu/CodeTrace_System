@@ -84,7 +84,10 @@ def citation_numbers(value) -> list[int]:
         return []
     text = value.strip().replace("【", "[").replace("】", "]")
     text = re.sub(r"证据\s*", "", text)
-    text = text.replace("][", ",").strip("[] ")
+    # 先连接跨括号范围，再拆相邻引用；否则 [1]–[6] 只剩两个端点。
+    text = re.sub(r"\]\s*([-–—])\s*\[", r"\1", text)
+    text = re.sub(r"\]\s*\[", ",", text).strip("[] ")
+    text = re.sub(r"\s*([-–—])\s*", r"\1", text)
     if not re.fullmatch(r"[0-9,，、\s–—-]+", text):
         return []
     result = []
@@ -96,6 +99,14 @@ def citation_numbers(value) -> list[int]:
         if 0 < first <= last and last - first <= 100:
             result.extend(range(first, last + 1))
     return list(dict.fromkeys(result))
+
+
+def answer_citation_numbers(answer: str) -> list[int]:
+    """提取正文中的引用，优先整体匹配跨括号范围；不识别裸数字。"""
+    bracket = r"(?:\[[0-9,，、\s–—-]+\]|【[0-9,，、\s–—-]+】)"
+    pattern = rf"{bracket}(?:\s*[-–—]\s*{bracket})?"
+    return list(dict.fromkeys(number for match in re.finditer(pattern, answer)
+                             for number in citation_numbers(match.group())))
 
 
 class EvidenceAssessmentService:
@@ -404,7 +415,7 @@ class EvidenceAssessmentService:
         if not isinstance(data.get("aspects"), list) or not isinstance(data.get("claims"), list) or not isinstance(data.get("citation_checks"), list):
             raise ValueError("回答核验缺少必要明细")
         valid_numbers = {item["number"] for item in evidence}
-        cited_numbers = {n for value in re.findall(r"[\[【]([^\]】]+)[\]】]", answer) for n in citation_numbers(value)}
+        cited_numbers = set(answer_citation_numbers(answer))
         checks = {}
         for item in data["citation_checks"]:
             if not isinstance(item, dict) or len(citation_numbers(item.get("citation"))) != 1:
