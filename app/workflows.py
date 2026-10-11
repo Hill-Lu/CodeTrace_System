@@ -75,7 +75,8 @@ async def search(embedding, vectors, repository, version_id, question, config, t
     rows, vector_scores = result["rows"], result["scores"]
     analyses, ai_available, fallback_reason, assessment_stats = {}, False, "", {}
     if rows and chat and chat_config and all(chat_config.get(key) for key in ("api_key", "base_url", "model")):
-        assessor = EvidenceAssessmentService(chat, repository if hasattr(repository, "get_runtime_profile") else None)
+        assessor = EvidenceAssessmentService(chat, repository if hasattr(repository, "get_runtime_profile") else None,
+                                             version_id=version_id, source="search")
         try:
             analyses, assessment_stats = await assessor.assess_batches(
                 question, fallback_query_plan(question), rows, chat_config, token)
@@ -96,7 +97,8 @@ async def search(embedding, vectors, repository, version_id, question, config, t
 
 async def answer(embedding, vectors, repository, chat, version_id, question, embedding_config,
                  chat_config, token, emit, mode="standard"):
-    assessor = EvidenceAssessmentService(chat, repository if hasattr(repository, "get_runtime_profile") else None)
+    assessor = EvidenceAssessmentService(chat, repository if hasattr(repository, "get_runtime_profile") else None,
+                                         version_id=version_id, source="answer")
     emit("stage", "分析问题")
     try:
         plan = await assessor.plan(question, chat_config)

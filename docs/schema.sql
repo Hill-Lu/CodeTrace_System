@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS code_chunks (
     end_column INTEGER NOT NULL DEFAULT 0,
     content TEXT NOT NULL,
     chunk_hash TEXT NOT NULL,
-    parse_mode TEXT NOT NULL CHECK(parse_mode IN ('ast', 'fixed')),
+    parse_mode TEXT NOT NULL CHECK(parse_mode IN ('结构化分块', '固定行分块')),
     created_at TEXT NOT NULL,
     UNIQUE(file_id, chunk_index),
     FOREIGN KEY(file_id) REFERENCES files(file_id) ON DELETE CASCADE
@@ -143,6 +143,15 @@ CREATE TABLE IF NOT EXISTS evidence_assessments (
  support_score REAL NOT NULL, details_json TEXT NOT NULL,
  PRIMARY KEY(message_id, chunk_id), FOREIGN KEY(message_id) REFERENCES messages(message_id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS assessment_failures (
+ failure_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, version_id TEXT,
+ source TEXT NOT NULL, model TEXT NOT NULL, batch_id TEXT NOT NULL,
+ chunk_id TEXT, stage TEXT NOT NULL, reason_code TEXT NOT NULL,
+ reason TEXT NOT NULL, exception_type TEXT, http_status INTEGER,
+ created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assessment_failures_run ON assessment_failures(run_id);
+CREATE INDEX IF NOT EXISTS idx_assessment_failures_version ON assessment_failures(version_id);
 CREATE TABLE IF NOT EXISTS model_runtime_profiles (
  connection_hash TEXT NOT NULL, model TEXT NOT NULL, successful_batch_budget INTEGER NOT NULL,
  last_overflow_at TEXT, last_success_at TEXT, PRIMARY KEY(connection_hash, model)

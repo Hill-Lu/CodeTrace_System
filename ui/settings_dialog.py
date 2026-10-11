@@ -1,12 +1,13 @@
 """模型与 API 配置对话框：分区表单、字段校验和连接测试。
 
-密钥只写入本机 QSettings，不落盘到项目文件；测试连接在后台线程执行，
+密钥只写入本机 SQLite，不落盘到项目文件；测试连接在后台线程执行，
 避免网络请求阻塞界面，并且返回信息会先做脱敏处理。
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtCore import Qt, Signal
+from app.model_settings import ModelSettings
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -61,13 +62,12 @@ class SecretEdit(QWidget):
 class SettingsDialog(QDialog):
     """模型与 API 配置对话框。
 
-    与主窗口的约定保持不变：保存后发出 ``settings_saved``，跳过配置时写入
-    ``embedding/wizard_seen``，因此主窗口的配置检查逻辑不需要改动。
+    保存事务成功后发出 ``settings_saved``；跳过配置不写入任何配置。
     """
 
     settings_saved = Signal(dict)
 
-    def __init__(self, settings: QSettings, parent: QWidget | None = None) -> None:
+    def __init__(self, settings: ModelSettings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.settings = settings
         self.tasks = getattr(parent, "tasks", None) or TaskController(self)
@@ -101,7 +101,7 @@ class SettingsDialog(QDialog):
         self.status_label.setWordWrap(True)
         root.addWidget(self.status_label)
 
-        note = QLabel("密钥只保存到本机配置，不写入项目代码，也不会出现在日志里。")
+        note = QLabel("配置与密钥保存在本机 SQLite 数据库中（未加密），不写入项目代码或日志。")
         note.setObjectName("mutedLabel")
         note.setWordWrap(True)
         root.addWidget(note)
@@ -235,7 +235,6 @@ class SettingsDialog(QDialog):
             "embedding/key": self._secrets["embedding/key"].text().strip(),
             "embedding/dimensions": "1024",
             "embedding/batch_size": "10",
-            "embedding/wizard_seen": "true",
         }
 
     # ------------------------------------------------------------------ 校验
@@ -299,18 +298,18 @@ class SettingsDialog(QDialog):
         values = self._collect()
         if not self._validate(values):
             return
-        for key, value in values.items():
-            self.settings.setValue(key, value)
-        self.settings.sync()
+        try:
+            self.settings.save(values)
+        except Exception:
+            self._set_status("配置保存失败，请检查数据库是否可写后重试。")
+            return
         self.settings_saved.emit(values)
         self.accept()
 
     def skip(self) -> None:
-        """记录用户暂时跳过配置，后续在需要向量化时再次提示。"""
+        """暂时跳过，不写入配置。"""
         if self._busy or not self.tasks.available:
             return
-        self.settings.setValue("embedding/wizard_seen", "true")
-        self.settings.sync()
         self.reject()
 
     def reject(self) -> None:

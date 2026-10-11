@@ -5,7 +5,10 @@ from pathlib import Path
 from typing import Iterable, Iterator
 from contextlib import contextmanager
 
-from .models import CodeChunk, FileRecord, ProjectVersion, EMBEDDING_TEXT_VERSION
+from .models import (
+    CodeChunk, FileRecord, ProjectVersion, EMBEDDING_TEXT_VERSION,
+    FIXED_LINE_CHUNK_MODE, STRUCTURED_CHUNK_MODE,
+)
 
 # 所有建表语句集中在这里，应用启动时会自动执行且不会覆盖已有数据。
 SCHEMA = """
@@ -30,7 +33,7 @@ CREATE TABLE IF NOT EXISTS code_chunks (
  symbol_name TEXT, parent_symbol TEXT, start_line INTEGER NOT NULL CHECK(start_line >= 1),
  end_line INTEGER NOT NULL CHECK(end_line >= start_line), start_column INTEGER NOT NULL DEFAULT 0,
  end_column INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL, chunk_hash TEXT NOT NULL,
- parse_mode TEXT NOT NULL CHECK(parse_mode IN ('ast','fixed')), created_at TEXT NOT NULL,
+ parse_mode TEXT NOT NULL CHECK(parse_mode IN ('结构化分块','固定行分块')), created_at TEXT NOT NULL,
  UNIQUE(file_id, chunk_index), FOREIGN KEY(file_id) REFERENCES files(file_id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS conversations (conversation_id TEXT PRIMARY KEY, project_id TEXT, created_at TEXT NOT NULL);
@@ -82,6 +85,15 @@ CREATE TABLE IF NOT EXISTS evidence_assessments (
  support_score REAL NOT NULL, details_json TEXT NOT NULL,
  PRIMARY KEY(message_id, chunk_id), FOREIGN KEY(message_id) REFERENCES messages(message_id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS assessment_failures (
+ failure_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, version_id TEXT,
+ source TEXT NOT NULL, model TEXT NOT NULL, batch_id TEXT NOT NULL,
+ chunk_id TEXT, stage TEXT NOT NULL, reason_code TEXT NOT NULL,
+ reason TEXT NOT NULL, exception_type TEXT, http_status INTEGER,
+ created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assessment_failures_run ON assessment_failures(run_id);
+CREATE INDEX IF NOT EXISTS idx_assessment_failures_version ON assessment_failures(version_id);
 CREATE TABLE IF NOT EXISTS model_runtime_profiles (
  connection_hash TEXT NOT NULL, model TEXT NOT NULL, successful_batch_budget INTEGER NOT NULL,
  last_overflow_at TEXT, last_success_at TEXT, PRIMARY KEY(connection_hash, model)
@@ -101,9 +113,54 @@ class Repository:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as conn:
             conn.executescript(SCHEMA)
+            self._migrate_chunk_modes(conn)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(vector_indexes)")}
             if "text_version" not in columns:
                 conn.execute("ALTER TABLE vector_indexes ADD COLUMN text_version INTEGER NOT NULL DEFAULT 0")
+
+    @staticmethod
+    def _migrate_chunk_modes(conn: sqlite3.Connection) -> None:
+        """将旧库的 ast/fixed 枚举及约束迁移为中文分块方式。"""
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='code_chunks'"
+        ).fetchone()
+        table_sql = str(row["sql"] or "") if row else ""
+        if "'ast'" not in table_sql and "'fixed'" not in table_sql:
+            return
+
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.executescript(f"""
+            BEGIN IMMEDIATE;
+            DROP TABLE IF EXISTS code_chunks_mode_migration;
+            CREATE TABLE code_chunks_mode_migration (
+             chunk_id TEXT PRIMARY KEY, file_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, node_type TEXT NOT NULL,
+             symbol_name TEXT, parent_symbol TEXT, start_line INTEGER NOT NULL CHECK(start_line >= 1),
+             end_line INTEGER NOT NULL CHECK(end_line >= start_line), start_column INTEGER NOT NULL DEFAULT 0,
+             end_column INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL, chunk_hash TEXT NOT NULL,
+             parse_mode TEXT NOT NULL CHECK(parse_mode IN ('{STRUCTURED_CHUNK_MODE}','{FIXED_LINE_CHUNK_MODE}')),
+             created_at TEXT NOT NULL, UNIQUE(file_id, chunk_index),
+             FOREIGN KEY(file_id) REFERENCES files(file_id) ON DELETE CASCADE
+            );
+            INSERT INTO code_chunks_mode_migration
+            SELECT chunk_id, file_id, chunk_index, node_type, symbol_name, parent_symbol,
+                   start_line, end_line, start_column, end_column, content, chunk_hash,
+                   CASE parse_mode
+                       WHEN 'ast' THEN '{STRUCTURED_CHUNK_MODE}'
+                       WHEN 'fixed' THEN '{FIXED_LINE_CHUNK_MODE}'
+                       ELSE parse_mode
+                   END,
+                   created_at
+            FROM code_chunks;
+            DROP TABLE code_chunks;
+            ALTER TABLE code_chunks_mode_migration RENAME TO code_chunks;
+            CREATE INDEX IF NOT EXISTS idx_chunks_file ON code_chunks(file_id);
+            CREATE INDEX IF NOT EXISTS idx_chunks_symbol ON code_chunks(symbol_name);
+            CREATE INDEX IF NOT EXISTS idx_chunks_parent ON code_chunks(parent_symbol);
+            COMMIT;
+            """)
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -120,6 +177,45 @@ class Repository:
             raise
         finally:
             conn.close()
+
+    def save_assessment_failures(self, records: list[dict]) -> None:
+        """独立提交诊断，不依赖回答是否保存或候选是否仍然存在。"""
+        if not records:
+            return
+        with self.connection() as conn:
+            conn.executemany(
+                "INSERT INTO assessment_failures VALUES "
+                "(:failure_id,:run_id,:version_id,:source,:model,:batch_id,:chunk_id,"
+                ":stage,:reason_code,:reason,:exception_type,:http_status,:created_at)", records)
+
+    def list_assessment_failures(self, *, run_id: str | None = None,
+                                 version_id: str | None = None) -> list:
+        clauses, params = [], []
+        for key, value in (("run_id", run_id), ("version_id", version_id)):
+            if value is not None:
+                clauses.append(f"{key}=?")
+                params.append(value)
+        with self.connection() as conn:
+            return conn.execute("SELECT * FROM assessment_failures" +
+                                (" WHERE " + " AND ".join(clauses) if clauses else "") +
+                                " ORDER BY created_at, failure_id", params).fetchall()
+
+    def load_model_settings(self) -> dict[str, str]:
+        from .model_settings import MODEL_KEYS
+        with self.connection() as conn:
+            return {row["key"]: row["value"] for row in conn.execute(
+                "SELECT key, value FROM settings") if row["key"] in MODEL_KEYS}
+
+    def save_model_settings(self, values: dict[str, str]) -> None:
+        from .model_settings import MODEL_KEYS
+        if set(values) - set(MODEL_KEYS):
+            raise ValueError("未知的模型配置字段")
+        with self.connection() as conn:
+            conn.executemany(
+                "INSERT INTO settings(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [(key, str(value)) for key, value in values.items()],
+            )
 
     def find_project(self, source_path: str, source_type: str):
         with self.connection() as conn:

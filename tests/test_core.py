@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from app.chat_service import build_evidence_context, evidence_level
 from app.database import Repository
+from app.models import FIXED_LINE_CHUNK_MODE
 
 
 class CoreWorkflowTests(unittest.TestCase):
@@ -52,7 +53,7 @@ class CoreWorkflowTests(unittest.TestCase):
         chunks = self.repository.list_chunks(version.version_id)
 
         self.assertTrue(chunks)
-        self.assertTrue(all(row["parse_mode"] == "fixed" for row in chunks))
+        self.assertTrue(all(row["parse_mode"] == FIXED_LINE_CHUNK_MODE for row in chunks))
 
     def test_zip_path_traversal_is_rejected(self) -> None:
         archive = self.root / "unsafe.zip"

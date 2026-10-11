@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 from app.assessment_service import EvidenceAssessmentService
 from app.evidence_service import calculate_reliability, fallback_query_plan
 from app.database import Repository
+from app.models import STRUCTURED_CHUNK_MODE
 from app.project_service import ProjectService
 from app.retrieval_service import RetrievalService
 from ui.chat_panel import ChatPanel
@@ -19,7 +20,8 @@ CONFIG = {"api_key": "fake", "base_url": "https://example.invalid", "model": "te
 
 def rows(count):
     return [{"chunk_id": str(i), "relative_path": f"f{i}.py", "symbol_name": f"f{i}",
-             "parent_symbol": None, "node_type": "function", "parse_mode": "ast", "chunk_hash": str(i),
+             "parent_symbol": None, "node_type": "function", "parse_mode": STRUCTURED_CHUNK_MODE,
+             "chunk_hash": str(i),
              "start_line": 1, "end_line": 2, "content": "def run(): pass"} for i in range(count)]
 
 def assessment(item):

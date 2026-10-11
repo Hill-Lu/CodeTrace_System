@@ -7,6 +7,10 @@ from pathlib import Path
 # 0 表示旧版索引：数据库代码块的源码可能未进入向量化输入。
 EMBEDDING_TEXT_VERSION = 1
 
+# 数据库、检索逻辑和界面共用的分块方式，避免暴露内部英文缩写。
+STRUCTURED_CHUNK_MODE = "结构化分块"
+FIXED_LINE_CHUNK_MODE = "固定行分块"
+
 
 @dataclass
 class FileRecord:
@@ -27,7 +31,7 @@ class FileRecord:
 
 @dataclass
 class CodeChunk:
-    """AST 代码块或固定长度后备代码块。"""
+    """按语法结构或固定行数切分得到的代码块。"""
     chunk_id: str
     file_id: str
     relative_path: str

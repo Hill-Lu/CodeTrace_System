@@ -13,7 +13,7 @@ import tree_sitter_java
 import tree_sitter_javascript
 import tree_sitter_typescript
 
-from .models import CodeChunk, FileRecord
+from .models import CodeChunk, FileRecord, FIXED_LINE_CHUNK_MODE, STRUCTURED_CHUNK_MODE
 
 
 GRAMMARS = {
@@ -101,7 +101,8 @@ class ParserService:
                 start_line = range_node.start_point.row + 1
                 end_line = range_node.end_point.row + (2 if range_node.end_point.column else 1)
                 chunks.append(self._chunk(file, index, category, symbol, parent, start_line, max(start_line, end_line),
-                                          range_node.start_point.column, range_node.end_point.column, content, "ast"))
+                                          range_node.start_point.column, range_node.end_point.column, content,
+                                          STRUCTURED_CHUNK_MODE))
             file.parse_status = "parsed"
             return chunks
         except (KeyError, ValueError, RuntimeError) as exc:
@@ -149,7 +150,7 @@ class ParserService:
         file.parse_status = "fallback"
         return [self._chunk(file, index, "fallback", None, None, start + 1,
                             min(start + MAX_FIXED_LINES, len(lines)), 0, 0,
-                            "".join(lines[start:start + MAX_FIXED_LINES]), "fixed")
+                            "".join(lines[start:start + MAX_FIXED_LINES]), FIXED_LINE_CHUNK_MODE)
                 for index, start in enumerate(range(0, len(lines), MAX_FIXED_LINES))]
 
     @staticmethod

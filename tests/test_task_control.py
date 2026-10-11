@@ -100,9 +100,11 @@ class ControllerTests(unittest.TestCase):
 
     def test_settings_close_cancels_and_waits(self):
         with tempfile.TemporaryDirectory() as root:
-            settings = QSettings(root + "/settings.ini", QSettings.Format.IniFormat)
-            for key, value in {"chat/url": "https://example.invalid/v1", "chat/model": "test", "chat/key": "fake"}.items():
-                settings.setValue(key, value)
+            from pathlib import Path
+            from app.database import Repository
+            from app.model_settings import ModelSettings
+            settings = ModelSettings(Repository(Path(root) / "settings.sqlite3"))
+            settings.save({"chat/url": "https://example.invalid/v1", "chat/model": "test", "chat/key": "fake"})
             dialog = SettingsDialog(settings)
             entered, cleaned = threading.Event(), threading.Event()
             async def delayed(*args):

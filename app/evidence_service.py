@@ -7,6 +7,8 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from .models import STRUCTURED_CHUNK_MODE
+
 
 @dataclass
 class QuestionAspect:
@@ -168,7 +170,7 @@ def make_excerpt(row: Any, question: str, max_tokens: int = 3000) -> EvidenceExc
 def evidence_score(assessment: dict[str, Any], parse_mode: str, truncated: bool) -> float:
     weights = {"relevance": .25, "direct_support": .35, "completeness": .20,
                "structural_consistency": .15}
-    result = 0.05 * (1.0 if parse_mode == "ast" else .65)
+    result = 0.05 * (1.0 if parse_mode == STRUCTURED_CHUNK_MODE else .65)
     for key, weight in weights.items():
         value = float(assessment[key])
         if not math.isfinite(value) or not 0 <= value <= 1:

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from tree_sitter import Parser
 
+from .models import STRUCTURED_CHUNK_MODE
 from .parser_service import GRAMMARS
 
 
@@ -16,7 +17,7 @@ def extract_symbol_relations(version_id: str, files: list, chunks: list) -> list
     by_file = defaultdict(list)
     by_symbol = defaultdict(list)
     for chunk in chunks:
-        if chunk.parse_mode != "ast":
+        if chunk.parse_mode != STRUCTURED_CHUNK_MODE:
             continue
         by_file[chunk.file_id].append(chunk)
         if chunk.symbol_name:

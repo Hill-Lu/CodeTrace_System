@@ -18,7 +18,7 @@ from app.project_service import ProjectService
 from app.relation_service import extract_symbol_relations
 from app.retrieval_service import RetrievalService
 from app.vector_service import VectorService
-from app.models import EmbeddingResult
+from app.models import EmbeddingResult, STRUCTURED_CHUNK_MODE
 from app.workflows import answer
 
 
@@ -122,7 +122,7 @@ class AdaptivePipelineTests(unittest.TestCase):
                          "display": True, "reason": "源码直接声明", "evidence_points": ["声明"],
                          "limitations": "无"} for row in payload["source_data_begin"]]}
         rows = [{"chunk_id": str(i), "relative_path": f"f{i}.py", "symbol_name": f"f{i}",
-                 "parent_symbol": None, "node_type": "function", "parse_mode": "ast",
+                 "parent_symbol": None, "node_type": "function", "parse_mode": STRUCTURED_CHUNK_MODE,
                  "start_line": 1, "end_line": 2, "content": f"def f{i}(): pass"} for i in range(13)]
         chat = Chat()
         assessed, stats = asyncio.run(EvidenceAssessmentService(chat).assess_batches(
@@ -145,7 +145,7 @@ class AdaptivePipelineTests(unittest.TestCase):
                          "direct_support": .8, "completeness": .8, "structural_consistency": .8,
                          "evidence_role": "direct", "supports_aspects": ["a1"], "display": True}]}
         rows = [{"chunk_id": str(i), "relative_path": f"f{i}.py", "symbol_name": f"f{i}",
-                 "parent_symbol": None, "node_type": "function", "parse_mode": "ast",
+                 "parent_symbol": None, "node_type": "function", "parse_mode": STRUCTURED_CHUNK_MODE,
                  "start_line": 1, "end_line": 2, "content": "def f(): pass"} for i in range(6)]
         chat = SmallContextChat()
         assessed, stats = asyncio.run(EvidenceAssessmentService(chat).assess_batches(
@@ -160,7 +160,7 @@ class AdaptivePipelineTests(unittest.TestCase):
     def test_multidimensional_score_rejects_nonfinite_value(self):
         with self.assertRaises(ValueError):
             evidence_score({"relevance": float("nan"), "direct_support": .8,
-                            "completeness": .8, "structural_consistency": .8}, "ast", False)
+                            "completeness": .8, "structural_consistency": .8}, STRUCTURED_CHUNK_MODE, False)
 
     def test_reliability_is_calculated_not_accepted_from_model(self):
         plan = fallback_query_plan("函数在哪里")

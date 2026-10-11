@@ -3,6 +3,9 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from pathlib import Path
+from app.database import Repository
+from app.model_settings import ModelSettings
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -20,11 +23,10 @@ class SettingsFocusTests(unittest.TestCase):
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.settings = QSettings(self.temp.name + "/settings.ini", QSettings.Format.IniFormat)
-        for key, value in {"chat/url": "https://example.invalid/v1", "chat/model": "test-model",
+        self.settings = ModelSettings(Repository(Path(self.temp.name) / "settings.sqlite3"))
+        self.settings.save({"chat/url": "https://example.invalid/v1", "chat/model": "test-model",
                            "chat/key": "test-key", "embedding/key": "test-key",
-                           "embedding/url": "https://example.invalid/v1"}.items():
-            self.settings.setValue(key, value)
+                           "embedding/url": "https://example.invalid/v1"})
         self.dialog = SettingsDialog(self.settings)
         self.dialog.show()
         self.dialog.activateWindow()
@@ -35,7 +37,6 @@ class SettingsFocusTests(unittest.TestCase):
         self.dialog.close()
         self.dialog.deleteLater()
         self.app.processEvents()
-        self.settings.sync()
         self.temp.cleanup()
 
     def test_mouse_and_keyboard_keep_focus_and_prevent_duplicate_requests(self):
@@ -85,7 +86,6 @@ class SettingsFocusTests(unittest.TestCase):
         self.dialog._fields["embedding/url"].clear()
         self.dialog._secrets["embedding/key"].edit.clear()
         self.dialog.save()
-        self.settings.sync()
         self.assertEqual(self.settings.value("chat/url", ""), "")
         self.assertEqual(self.settings.value("chat/model", ""), "")
         self.assertEqual(self.settings.value("chat/key", ""), "")

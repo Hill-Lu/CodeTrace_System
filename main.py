@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.database import Repository
+from app.model_settings import ModelSettings, migrate_model_settings
 from app.project_service import ProjectService
 from app.embedding_service import EmbeddingService
 from app.chat_service import ChatService, build_evidence_context, evidence_level
@@ -286,6 +287,12 @@ class CodeLensWindow(QMainWindow):
         self.project_root: Path | None = None
         app_data = Path.home() / "AppData" / "Local" / "ASTSystem"
         self.repository = Repository(app_data / "data" / "ast_system.sqlite3")
+        try:
+            migrate_model_settings(self.repository, self.settings)
+        except Exception:
+            QTimer.singleShot(0, lambda: QMessageBox.warning(
+                self, "模型配置迁移", "模型配置迁移或旧配置清理未完成。请检查数据库和本机设置权限；未确认保存成功的配置不会从注册表删除。"))
+        self.model_settings = ModelSettings(self.repository)
         self.project_service = ProjectService(self.repository, app_data)
         self.embedding_service = EmbeddingService()
         self.chat_service = ChatService()
@@ -303,7 +310,7 @@ class CodeLensWindow(QMainWindow):
         self._panel_widths: dict[int, int] = {}
         self._failed_version_id: str | None = None
         self._active_task: str | None = None
-        self.setWindowTitle("基于 AST 分块的多语言代码语义检索与可追溯问答系统")
+        self.setWindowTitle("CodeTrace System")
         self.resize(1440, 900)
         # 三栏最小宽度之和需要一个足够的窗口宽度，避免启动时被迫隐藏侧栏。
         self.setMinimumSize(self.MIN_WINDOW_WIDTH, 680)
@@ -527,7 +534,7 @@ class CodeLensWindow(QMainWindow):
         return panel
 
     def _build_code_panel(self) -> QWidget:
-        # 使用垂直分隔条，让源码区域和 AST 表格可以按需调整或折叠。
+        # 使用垂直分隔条，让源码区域和代码块表格可以按需调整或折叠。
         panel = QWidget()
         panel.setObjectName("panel")
         layout = QVBoxLayout(panel)
@@ -564,7 +571,7 @@ class CodeLensWindow(QMainWindow):
 
         self.chunk_table = QTableWidget(0, 8)
         self.chunk_table.setMinimumHeight(0)
-        self.chunk_table.setHorizontalHeaderLabels(["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源", "相似度"])
+        self.chunk_table.setHorizontalHeaderLabels(["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "分块方式", "相似度"])
         self.chunk_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.chunk_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.chunk_table.setSortingEnabled(True)
@@ -584,21 +591,21 @@ class CodeLensWindow(QMainWindow):
         self._temporary_confidence_scores: dict[str, float] = {}
         self._temporary_score_mode = ""
 
-        ast_panel = QWidget()
-        ast_panel.setObjectName("astPanel")
-        ast_panel.setMinimumHeight(0)
-        ast_layout = QVBoxLayout(ast_panel)
-        ast_layout.setContentsMargins(0, 4, 0, 0)
-        ast_layout.setSpacing(6)
-        ast_bar = QHBoxLayout()
-        ast_bar.addWidget(section_heading("AST 代码块", "layers"))
-        ast_hint = QLabel("单击行定位源码，单击表头排序")
-        ast_hint.setObjectName("mutedLabel")
-        ast_bar.addWidget(ast_hint)
-        ast_bar.addStretch()
+        chunk_panel = QWidget()
+        chunk_panel.setObjectName("chunkPanel")
+        chunk_panel.setMinimumHeight(0)
+        chunk_layout = QVBoxLayout(chunk_panel)
+        chunk_layout.setContentsMargins(0, 4, 0, 0)
+        chunk_layout.setSpacing(6)
+        chunk_bar = QHBoxLayout()
+        chunk_bar.addWidget(section_heading("代码块", "layers"))
+        chunk_hint = QLabel("单击行定位源码，单击表头排序")
+        chunk_hint.setObjectName("mutedLabel")
+        chunk_bar.addWidget(chunk_hint)
+        chunk_bar.addStretch()
         self.chunk_count_label = QLabel("")
         self.chunk_count_label.setObjectName("mutedLabel")
-        ast_bar.addWidget(self.chunk_count_label)
+        chunk_bar.addWidget(self.chunk_count_label)
         self.chunk_filter = QLineEdit()
         self.chunk_filter.setPlaceholderText("过滤：路径 / 语言 / 节点 / 符号")
         self.chunk_filter.setClearButtonEnabled(True)
@@ -606,20 +613,20 @@ class CodeLensWindow(QMainWindow):
         self.chunk_filter.setMaximumWidth(230)
         self.chunk_filter.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.chunk_filter.textChanged.connect(self._apply_chunk_filter)
-        ast_bar.addWidget(self.chunk_filter)
+        chunk_bar.addWidget(self.chunk_filter)
         self.chunk_prev_button = QPushButton("上一页")
         self.chunk_prev_button.setObjectName("ghostButton")
         self.chunk_prev_button.clicked.connect(lambda: self._change_chunk_page(-1))
-        ast_bar.addWidget(self.chunk_prev_button)
+        chunk_bar.addWidget(self.chunk_prev_button)
         self.chunk_page_label = QLabel("")
         self.chunk_page_label.setObjectName("mutedLabel")
-        ast_bar.addWidget(self.chunk_page_label)
+        chunk_bar.addWidget(self.chunk_page_label)
         self.chunk_next_button = QPushButton("下一页")
         self.chunk_next_button.setObjectName("ghostButton")
         self.chunk_next_button.clicked.connect(lambda: self._change_chunk_page(1))
-        ast_bar.addWidget(self.chunk_next_button)
-        ast_layout.addLayout(ast_bar)
-        ast_layout.addWidget(self.chunk_table, 1)
+        chunk_bar.addWidget(self.chunk_next_button)
+        chunk_layout.addLayout(chunk_bar)
+        chunk_layout.addWidget(self.chunk_table, 1)
         if not self._chunk_paged:
             self._apply_chunk_filter()
 
@@ -628,13 +635,13 @@ class CodeLensWindow(QMainWindow):
         self.code_splitter.setHandleWidth(8)
         self.code_splitter.setChildrenCollapsible(False)
         self.code_splitter.addWidget(self.code_view)
-        self.code_splitter.addWidget(ast_panel)
-        self.code_splitter.handle(1).setToolTip("上下拖动调整 AST 表格；拖到底部隐藏，再向上拖动恢复")
+        self.code_splitter.addWidget(chunk_panel)
+        self.code_splitter.handle(1).setToolTip("上下拖动调整代码块表格；拖到底部隐藏，再向上拖动恢复")
         self.code_splitter.setStretchFactor(0, 3)
         self.code_splitter.setStretchFactor(1, 1)
         self.code_splitter.setCollapsible(0, False)
         self.code_splitter.setCollapsible(1, True)
-        # AST 结果保留为可展开的追溯证据，默认折叠，主视图优先展示源码。
+        # 代码块结果保留为可展开的追溯证据，默认折叠，主视图优先展示源码。
         self.code_splitter.setSizes([760, 24])
         layout.addWidget(self.code_splitter, 1)
         return panel
@@ -1072,13 +1079,13 @@ class CodeLensWindow(QMainWindow):
 
     def _embedding_config(self) -> dict[str, str]:
         """读取本机 Embedding 配置，不从项目文件读取密钥。"""
-        base_url = self.settings.value("embedding/url", "").strip()
+        base_url = self.model_settings.value("embedding/url", "").strip()
         return {
-            "api_key": self.settings.value("embedding/key", "").strip(),
+            "api_key": self.model_settings.value("embedding/key", "").strip(),
             "base_url": base_url,
-            "model": self.settings.value("embedding/model", "text-embedding-v4").strip() or "text-embedding-v4",
-            "dimensions": self.settings.value("embedding/dimensions", "1024").strip() or "1024",
-            "batch_size": self.settings.value("embedding/batch_size", "10").strip() or "10",
+            "model": self.model_settings.value("embedding/model", "text-embedding-v4"),
+            "dimensions": self.model_settings.value("embedding/dimensions", "1024"),
+            "batch_size": self.model_settings.value("embedding/batch_size", "10"),
         }
 
     def maybe_show_guide(self) -> None:
@@ -1131,7 +1138,7 @@ class CodeLensWindow(QMainWindow):
     def open_settings(self) -> None:
         if not self.tasks.available:
             return
-        dialog = SettingsDialog(self.settings, self)
+        dialog = SettingsDialog(self.model_settings, self)
         dialog.settings_saved.connect(self._settings_saved)
         dialog.exec()
 
@@ -1160,9 +1167,9 @@ class CodeLensWindow(QMainWindow):
 
     def _chat_config(self) -> dict[str, str]:
         return {
-            "api_key": self.settings.value("chat/key", "").strip(),
-            "base_url": self.settings.value("chat/url", "").strip(),
-            "model": self.settings.value("chat/model", "").strip(),
+            "api_key": self.model_settings.value("chat/key", "").strip(),
+            "base_url": self.model_settings.value("chat/url", "").strip(),
+            "model": self.model_settings.value("chat/model", "").strip(),
         }
 
     def _has_chat_config(self) -> bool:
@@ -1172,7 +1179,7 @@ class CodeLensWindow(QMainWindow):
         if not self.tasks.available:
             return
         if not self.current_version_id:
-            QMessageBox.information(self, "尚未打开项目", "请先导入项目并生成 AST 代码块。")
+            QMessageBox.information(self, "尚未打开项目", "请先导入项目并生成代码块。")
             return
         if not self._has_embedding_config():
             self.statusBar().showMessage("Embedding 配置不完整，请在设置中填写 API 地址和密钥")
@@ -1321,7 +1328,7 @@ class CodeLensWindow(QMainWindow):
         self._temporary_score_mode = mode
         has_support = mode in {"full", "unverified", "ai_weighted"}
         self.chunk_table.setColumnCount(9 if has_support else 8)
-        labels = ["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源", "向量相关性"]
+        labels = ["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "分块方式", "向量相关性"]
         if has_support:
             labels.append("证据支持度" if mode in {"full", "unverified"} else "临时证据分")
         self.chunk_table.setHorizontalHeaderLabels(labels)
@@ -1332,7 +1339,7 @@ class CodeLensWindow(QMainWindow):
         if hasattr(self, "chunk_table"):
             self.chunk_table.setColumnCount(8)
             self.chunk_table.setHorizontalHeaderLabels(
-                ["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "来源", "相似度"]
+                ["文件路径", "语言", "节点", "函数/类名", "起始行", "结束行", "分块方式", "相似度"]
             )
 
     def _show_search_results(self, rows, scores: dict[str, float],
@@ -1363,7 +1370,7 @@ class CodeLensWindow(QMainWindow):
                                    Qt.SortOrder.DescendingOrder)
 
     def _fill_chunk_table(self, records: list[dict]) -> None:
-        """统一填充 AST 表格；填充期间关闭排序和信号，避免行序跳动和误触发定位。"""
+        """统一填充代码块表格；填充期间关闭排序和信号，避免行序跳动和误触发定位。"""
         self.chunk_table.setSortingEnabled(False)
         self.chunk_table.blockSignals(True)
         self.chunk_table.setRowCount(0)

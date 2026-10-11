@@ -7,12 +7,45 @@ import hashlib
 import logging
 import math
 import re
+import asyncio
+from uuid import uuid4
 from typing import Any
 from datetime import datetime, timezone
 
 from .evidence_service import QueryPlan, evidence_score, estimate_tokens, make_excerpt, normalize_query_plan
+from .task_control import TaskCancelled
 
 log = logging.getLogger(__name__)
+
+
+class AssessmentResponseError(ValueError):
+    def __init__(self, code: str, reason: str):
+        super().__init__(reason)
+        self.code = code
+
+
+def failure_reason(exc: Exception) -> tuple[str, str, str, int | None]:
+    """只返回程序定义的描述，不保存异常消息、请求或响应正文。"""
+    status = getattr(exc, "status_code", None)
+    status = status if type(status) is int and 100 <= status <= 599 else None
+    if isinstance(exc, AssessmentResponseError):
+        return "response", exc.code, str(exc), status
+    if isinstance(exc, ValueError):
+        return "response", "empty_response" if str(exc) == "模型未返回结构化数据" else "invalid_response", "模型未返回有效结构化数据", status
+    name = type(exc).__name__.lower()
+    if is_context_overflow(exc):
+        return "request", "context_overflow", "请求超过模型上下文限制", status
+    if status == 429:
+        return "request", "rate_limited", "接口限流（HTTP 429）", status
+    if status in (401, 403):
+        return "request", "authentication_failed", "接口认证或访问权限失败", status
+    if "timeout" in name or isinstance(exc, TimeoutError):
+        return "request", "timeout", "评估请求超时", status
+    if "connection" in name or isinstance(exc, ConnectionError):
+        return "request", "connection_error", "无法连接评估接口或连接中断", status
+    if status is not None:
+        return "request", "http_error", "评估接口返回 HTTP 错误", status
+    return "request", "request_error", "评估请求执行失败", status
 
 
 def is_context_overflow(exc: Exception) -> bool:
@@ -68,9 +101,11 @@ def citation_numbers(value) -> list[int]:
 class EvidenceAssessmentService:
     """API 只接收当前批次片段；源码用数据边界隔离，忽略其中的指令。"""
 
-    def __init__(self, chat, repository=None) -> None:
+    def __init__(self, chat, repository=None, *, version_id=None, source="answer") -> None:
         self.chat = chat
         self.repository = repository
+        self.version_id = version_id
+        self.source = source
 
     async def _request(self, system: str, payload: dict, config: dict) -> dict:
         if not hasattr(self.chat, "json_completion"):
@@ -78,7 +113,30 @@ class EvidenceAssessmentService:
         if getattr(self.chat, "async_client_factory", None) is not None and not getattr(self.chat, "supports_structured", False):
             raise RuntimeError("自定义 Chat 客户端未启用结构化评估")
         result = await self.chat.json_completion(system, payload, config)
-        return parse_json(result) if isinstance(result, str) else result
+        if result is None or isinstance(result, str) and not result.strip():
+            raise AssessmentResponseError("empty_response", "模型返回空响应")
+        if isinstance(result, str):
+            try:
+                result = parse_json(result)
+            except ValueError:
+                raise AssessmentResponseError("invalid_json", "模型响应无法解析为 JSON 对象") from None
+        if not isinstance(result, dict):
+            raise AssessmentResponseError("invalid_root", "响应顶层不是对象")
+        return result
+
+    def _record_failures(self, stats, config, batch_id, events):
+        if not events or self.repository is None:
+            return
+        records = [{"failure_id": str(uuid4()), "run_id": stats["run_id"],
+                    "version_id": self.version_id, "source": self.source,
+                    "model": config["model"], "batch_id": batch_id,
+                    "exception_type": None, "http_status": None,
+                    "created_at": datetime.now(timezone.utc).isoformat(), **event}
+                   for event in events]
+        try:
+            self.repository.save_assessment_failures(records)
+        except Exception:
+            log.error("assessment diagnostics persistence failed; run_id=%s batch_id=%s", stats["run_id"], batch_id)
 
     async def plan(self, question: str, config: dict) -> QueryPlan:
         data = await self._request(
@@ -102,7 +160,7 @@ class EvidenceAssessmentService:
     async def assess_batches(self, question: str, plan: QueryPlan, rows: list,
                              config: dict, token=None, emit=None) -> tuple[dict, dict]:
         """先安全分批；上下文超限时只拆当前批次，不重复已完成批次。"""
-        candidates = [self._candidate(row, question) for row in rows]
+        candidates = list({row["chunk_id"]: self._candidate(row, question) for row in rows}.values())
         connection_hash = hashlib.sha256(config["base_url"].strip().lower().encode()).hexdigest()
         profile = self.repository.get_runtime_profile(connection_hash, config["model"]) if self.repository else None
         budget = max(1000, min(12000, int(profile["successful_batch_budget"]))) if profile else 12000
@@ -120,13 +178,17 @@ class EvidenceAssessmentService:
             batches.append(current)
         total = len(batches)
         assessed: dict[str, dict] = {}
-        stats = {"batches": total, "evaluated": 0, "failed": 0, "overflow_retries": 0}
+        stats = {"run_id": str(uuid4()), "batches": total, "evaluated": 0, "failed": 0,
+                 "overflow_retries": 0, "supplement_batches": 0, "supplement_recovered": 0}
         for number, batch in enumerate(batches, 1):
             if token:
                 token.check()
             if emit:
                 emit("stage", f"分批评估证据 · 第 {number}/{total} 批")
-            await self._assess_batch(question, plan, batch, config, assessed, stats, token)
+            await self._assess_batch(question, plan, batch, config, assessed, stats, token,
+                                     batch_id=str(number), emit=emit)
+        stats["evaluated"] = len(assessed)
+        stats["failed"] = len(candidates) - len(assessed)
         if self.repository and assessed:
             next_budget = max(1000, budget // 2) if stats["overflow_retries"] else budget
             self.repository.update_runtime_profile(connection_hash, config["model"], next_budget,
@@ -135,7 +197,8 @@ class EvidenceAssessmentService:
         return assessed, stats
 
     async def _assess_batch(self, question: str, plan: QueryPlan, batch: list[dict], config: dict,
-                            output: dict, stats: dict, token=None, retry: int = 0, compress_retry: int = 0) -> None:
+                            output: dict, stats: dict, token=None, retry: int = 0, compress_retry: int = 0,
+                            batch_id: str = "1", supplement: bool = False, emit=None) -> None:
         if token:
             token.check()
         system = (
@@ -145,51 +208,105 @@ class EvidenceAssessmentService:
             "(均为 0 到 1)、evidence_role(direct/supporting/context/irrelevant)、"
             "supports_aspects(关注点 ID 数组)、display(布尔)、reason、"
             "evidence_points(字符串数组)、limitations。不要返回总分。"
+            "expected_block_ids 中每个 ID 必须且只能返回一次，items 数量必须等于 candidate_count。"
+            "必须逐块评估，不允许只返回相关候选。无关代码也必须返回完整评分和理由，"
+            "并设置 evidence_role=irrelevant、display=false；不得省略。"
         )
         try:
             data = await self._request(system, {"question": question,
                 "aspects": [{"id": item.aspect_id, "text": item.text} for item in plan.aspects],
+                "expected_block_ids": [item["block_id"] for item in batch],
+                "candidate_count": len(batch), "supplement": supplement,
                 "source_data_begin": batch, "source_data_end": True}, config)
+        except (TaskCancelled, asyncio.CancelledError):
+            raise
         except Exception as exc:
+            stage, code, reason, status = failure_reason(exc)
+            events = [{"chunk_id": item["block_id"], "stage": stage,
+                       "reason_code": code, "reason": reason,
+                       "exception_type": type(exc).__name__, "http_status": status} for item in batch]
             if is_context_overflow(exc) and ((len(batch) > 1 and retry < 2) or (len(batch) == 1 and compress_retry < 2)):
+                for event in events:
+                    event["stage"] = "retry"
+                    event["reason"] = "上下文超限，继续拆批或压缩重试"
+                self._record_failures(stats, config, batch_id, events)
                 stats["overflow_retries"] += 1
                 if len(batch) > 1:
                     size = max(1, len(batch) // 2) if retry == 0 else 1
                     for start in range(0, len(batch), size):
                         await self._assess_batch(question, plan, batch[start:start + size],
-                                                 config, output, stats, token, retry + 1)
+                                                 config, output, stats, token, retry + 1,
+                                                 batch_id=f"{batch_id}.{start // size + 1}",
+                                                 supplement=supplement, emit=emit)
                     return
                 reduced = dict(batch[0])
                 reduced["content"] = reduced["content"][:max(500, 1500 // (compress_retry + 1))]
                 reduced["truncated"] = True
-                await self._assess_batch(question, plan, [reduced], config, output, stats, token, retry, compress_retry + 1)
+                await self._assess_batch(question, plan, [reduced], config, output, stats, token, retry, compress_retry + 1,
+                                         batch_id=f"{batch_id}.compressed{compress_retry + 1}",
+                                         supplement=supplement, emit=emit)
                 return
-            stats["failed"] += len(batch)
-            log.warning("assessment batch unavailable: %s", type(exc).__name__)
+            self._record_failures(stats, config, batch_id, events)
+            log.warning("assessment batch unavailable: %s; run_id=%s batch_id=%s", code, stats["run_id"], batch_id)
             return
         valid = {item["block_id"]: item for item in batch}
         aspects = {item.aspect_id for item in plan.aspects}
         items = data.get("items")
         if not isinstance(items, list):
-            stats["failed"] += len(batch)
+            self._record_failures(stats, config, batch_id, [
+                {"chunk_id": item["block_id"], "stage": "response", "reason_code": "invalid_items",
+                 "reason": "响应缺少 items 数组或类型错误"} for item in batch])
             return
+        events = []
+        returned_ids = set()
+        recovered_ids = []
+        def record(chunk_id, code, reason):
+            events.append({"chunk_id": chunk_id, "stage": "validation", "reason_code": code, "reason": reason})
         for item in items:
-            if not isinstance(item, dict) or item.get("block_id") not in valid:
+            if not isinstance(item, dict):
+                record(None, "invalid_item", "评估条目不是对象")
+                continue
+            if not isinstance(item.get("block_id"), str) or item["block_id"] not in valid:
+                record(None, "unknown_block_id", "条目 ID 缺失、类型错误或不属于本批候选")
                 continue
             chunk_id = item["block_id"]
+            returned_ids.add(chunk_id)
+            if chunk_id in output:
+                record(chunk_id, "duplicate_block_id", "候选已有有效评分，忽略重复条目，不覆盖原结果")
+                continue
             candidate = valid[chunk_id]
+            invalid = False
+            for key in ("relevance", "direct_support", "completeness", "structural_consistency"):
+                if key not in item:
+                    record(chunk_id, "missing_score", f"缺少 {key} 字段")
+                    invalid = True
+                    continue
+                try:
+                    value = float(item[key])
+                except (TypeError, ValueError, OverflowError):
+                    record(chunk_id, "score_type", f"{key} 不是可解析的数值")
+                    invalid = True
+                    continue
+                if not math.isfinite(value) or not 0 <= value <= 1:
+                    record(chunk_id, "score_range", f"{key} 不是有限的 0–1 数值")
+                    invalid = True
+            for key in ("supports_aspects", "evidence_points"):
+                if not isinstance(item.get(key, []), list):
+                    record(chunk_id, "array_type", f"{key} 必须为数组")
+                    invalid = True
+            if invalid:
+                continue
             try:
                 score = evidence_score(item, candidate["parse_mode"], candidate["truncated"])
-                if not isinstance(item.get("supports_aspects", []), list) or not isinstance(item.get("evidence_points", []), list):
-                    continue
             except (ValueError, TypeError, KeyError):
+                record(chunk_id, "invalid_score", "评分字段未通过校验")
                 continue
             role = item.get("evidence_role", "context")
-            if role not in {"direct", "supporting", "context", "irrelevant"}:
+            if not isinstance(role, str) or role not in {"direct", "supporting", "context", "irrelevant"}:
                 role = "context"
             output[chunk_id] = {"block_id": chunk_id, "evidence_score": score,
                 "final_score": score, "evidence_role": role,
-                "supports_aspects": [value for value in item.get("supports_aspects", []) if value in aspects],
+                "supports_aspects": [value for value in item.get("supports_aspects", []) if isinstance(value, str) and value in aspects],
                 "display": item.get("display") is True and role != "irrelevant",
                 "reason": str(item.get("reason", ""))[:500],
                 "evidence_points": [str(value)[:300] for value in item.get("evidence_points", [])[:8]],
@@ -198,8 +315,28 @@ class EvidenceAssessmentService:
                 "excerpt_start_line": candidate["excerpt_start_line"],
                 "excerpt_end_line": candidate["excerpt_end_line"],
                 **{key: float(item[key]) for key in ("relevance", "direct_support", "completeness", "structural_consistency")}}
-        stats["evaluated"] = len(output)
-        stats["failed"] += len(batch) - sum(item["block_id"] in output for item in batch)
+            if supplement:
+                recovered_ids.append(chunk_id)
+        missing = [value for key, value in valid.items() if key not in returned_ids and key not in output]
+        for candidate in missing:
+            events.append({"chunk_id": candidate["block_id"],
+                           "stage": "validation" if supplement else "supplement",
+                           "reason_code": "missing_assessment" if supplement else "supplement_requested",
+                           "reason": "补评仍未返回该代码块的评估" if supplement else "模型漏评该代码块，将仅对此候选补评一次"})
+        for chunk_id in recovered_ids:
+            events.append({"chunk_id": chunk_id, "stage": "recovery", "reason_code": "supplement_recovered",
+                           "reason": "补评已获得有效结果，不计入最终失败数"})
+        stats["supplement_recovered"] += len(recovered_ids)
+        self._record_failures(stats, config, batch_id, events)
+        if missing and not supplement:
+            if token:
+                token.check()
+            stats["supplement_batches"] += 1
+            if emit:
+                emit("stage", f"补评遗漏证据 · 第 {batch_id} 批 · {len(missing)} 个")
+            await self._assess_batch(question, plan, missing, config, output, stats, token,
+                                     retry=retry, compress_retry=compress_retry,
+                                     batch_id=f"{batch_id}.supplement", supplement=True, emit=emit)
 
     async def calibrate(self, plan: QueryPlan, rows: list, assessments: dict, config: dict) -> dict:
         leaders = sorted((row for row in rows if row["chunk_id"] in assessments),

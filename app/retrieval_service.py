@@ -6,6 +6,7 @@ from collections import defaultdict
 import re
 
 from .evidence_service import QueryPlan, candidate_count, fallback_query_plan
+from .models import STRUCTURED_CHUNK_MODE
 
 
 def _normalized(score: float) -> float:
@@ -100,7 +101,8 @@ class RetrievalService:
                                max(1, len(tokens[chunk_id] | tokens[row["chunk_id"]]))
                                for row in selected), default=0.0)
                 exact_bonus = .3 if {"exact_symbol", "path"} & sources[chunk_id] else 0.0
-                parse_bonus = .03 if "parse_mode" in by_id[chunk_id].keys() and by_id[chunk_id]["parse_mode"] == "ast" else 0.0
+                parse_bonus = (.03 if "parse_mode" in by_id[chunk_id].keys()
+                               and by_id[chunk_id]["parse_mode"] == STRUCTURED_CHUNK_MODE else 0.0)
                 uncovered = {aspect.aspect_id for aspect in plan.aspects} - {
                     source for prior in selected for source in sources[prior["chunk_id"]]}
                 coverage_bonus = .15 if uncovered & sources[chunk_id] else 0

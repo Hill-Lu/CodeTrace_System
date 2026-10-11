@@ -14,7 +14,7 @@ QMainWindow { background: @canvas; }
 QWidget { color: @text; }
 QLabel { background: transparent; }
 /* 白色卡片内部的容器控件保持透明，避免出现灰色横条。 */
-#testRow, #testRow QLabel, #astPanel, #secretEdit { background: transparent; }
+#testRow, #testRow QLabel, #chunkPanel, #secretEdit { background: transparent; }
 QToolTip { background: @surface; color: @text; border: none; border-radius: 6px; padding: 5px 8px; }
 
 /* ---------- 菜单与状态栏 ---------- */

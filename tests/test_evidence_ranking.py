@@ -4,14 +4,15 @@ import unittest
 from types import SimpleNamespace
 
 from app.chat_service import ChatService, build_evidence_context
-from app.models import SearchResult
+from app.models import SearchResult, STRUCTURED_CHUNK_MODE
 from app.workflows import _normalized_vector_score, answer, search
 
 
 class EvidenceRankingTests(unittest.TestCase):
     def _search_fixtures(self, analysis):
         rows = [{
-            "chunk_id": "a", "relative_path": "main.py", "symbol_name": "run", "parent_symbol": None, "parse_mode": "ast",
+            "chunk_id": "a", "relative_path": "main.py", "symbol_name": "run", "parent_symbol": None,
+            "parse_mode": STRUCTURED_CHUNK_MODE,
             "start_line": 1, "end_line": 2, "node_type": "function", "content": "def run(): pass",
         }]
 

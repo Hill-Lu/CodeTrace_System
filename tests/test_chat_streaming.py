@@ -422,6 +422,8 @@ class ChatStreamIntegrationTests(unittest.TestCase):
 
     def test_window_close_waits_for_worker_and_preserves_no_partial_answer(self):
         entered, cleaned = threading.Event(), threading.Event()
+        # 本测试只验证检索期间退出；规划请求必须离线，不能等待真实网络失败。
+        self.window.chat_service.json_completion = AsyncMock(side_effect=RuntimeError("offline planning"))
         async def delayed_query(*args):
             entered.set()
             try:
@@ -476,9 +478,8 @@ class ChatStreamIntegrationTests(unittest.TestCase):
                 await asyncio.sleep(60)
             finally:
                 cleaned.set()
-        for key, value in {"chat/url": "https://example.invalid/v1", "chat/model": "test", "chat/key": "fake"}.items():
-            self.window.settings.setValue(key, value)
-        dialog = SettingsDialog(self.window.settings, self.window)
+        self.window.model_settings.save({"chat/url": "https://example.invalid/v1", "chat/model": "test", "chat/key": "fake"})
+        dialog = SettingsDialog(self.window.model_settings, self.window)
         self.window.show()
         dialog.show()
         with patch("ui.settings_dialog.test_connection", connection):
