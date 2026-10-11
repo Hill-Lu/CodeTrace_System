@@ -1,4 +1,6 @@
-# AST System（CodeTrace System）
+# CodeTrace System
+
+GitHub 仓库与本地项目目录名称统一为 `CodeTrace_System`。为兼容现有用户，应用数据目录仍使用 `%LOCALAPPDATA%\ASTSystem`，不影响已保存的模型配置、项目数据及向量缓存。
 
 基于 AST 分块的多语言代码语义检索与可追溯问答系统。当前版本已经完成项目导入与版本管理、AST 分块、SQLite 持久化、Embedding 向量化、后台语义检索、带引用证据的 Chat 流式问答，以及统一任务管理和安全退出。
 
