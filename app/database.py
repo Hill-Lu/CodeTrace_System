@@ -112,11 +112,18 @@ class Repository:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as conn:
+            from .release import SCHEMA_VERSION
+            if conn.execute("PRAGMA user_version").fetchone()[0] > SCHEMA_VERSION:
+                raise RuntimeError("数据库由更新版本创建，请使用兼容的新版本程序")
             conn.executescript(SCHEMA)
             self._migrate_chunk_modes(conn)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(vector_indexes)")}
             if "text_version" not in columns:
                 conn.execute("ALTER TABLE vector_indexes ADD COLUMN text_version INTEGER NOT NULL DEFAULT 0")
+            # Validate the runtime schema before registering a legacy database baseline.
+            if conn.execute("PRAGMA user_version").fetchone()[0] == 0 and conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise RuntimeError("数据库外键完整性校验失败，未登记结构版本")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @staticmethod
     def _migrate_chunk_modes(conn: sqlite3.Connection) -> None:

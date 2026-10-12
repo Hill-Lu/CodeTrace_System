@@ -1,8 +1,8 @@
 # CodeTrace System
 
-GitHub 仓库与本地项目目录名称统一为 `CodeTrace_System`。为兼容现有用户，应用数据目录仍使用 `%LOCALAPPDATA%\ASTSystem`，不影响已保存的模型配置、项目数据及向量缓存。
+GitHub 仓库、本地项目目录与应用数据目录名称统一为 `CodeTrace_System`。应用数据保存在 `%LOCALAPPDATA%\CodeTrace_System`；主题、窗口布局和指南设置继续沿用原有 QSettings 标识，保留用户偏好。旧安装升级时需先关闭程序，迁移旧数据目录、重命名数据库并同步数据库中的内部路径，不能仅手动改名目录。
 
-基于 Tree-sitter 语法树进行结构化分块的多语言代码语义检索与可追溯问答系统。当前版本已经完成项目导入与版本管理、结构化分块、SQLite 持久化、Embedding 向量化、后台语义检索、带引用证据的 Chat 流式问答，以及统一任务管理和安全退出。
+基于 Tree-sitter 语法树进行结构化分块的多语言代码语义检索与可追溯问答系统。当前版本已经完成项目导入与版本管理、结构化分块、SQLite 持久化、Embedding 向量化、后台语义检索、带引用证据的 Chat 流式问答、统一任务管理和安全退出，并配套 Windows x64 发行打包、Ed25519 签名增量更新与数据库结构版本管理。
 
 ## 当前已完成
 
@@ -33,6 +33,13 @@ GitHub 仓库与本地项目目录名称统一为 `CodeTrace_System`。为兼容
 - 对话、消息、引用证据、问题要点、多维证据评分、回答可靠度和从语法树提取的轻量符号关系均存入 SQLite；旧回答不补造新评分。模型配置（含密钥）保存在 `settings` 表，评估失败诊断保存在 `assessment_failures` 表。
 - 启用外键约束，版本删除时级联清理关联文件、代码块、向量索引元数据、向量映射及符号关系；历史对话、回答评估、失败诊断和共享向量缓存不会全部随版本删除。磁盘索引文件也不由数据库外键自动删除。
 - 独立建库脚本位于 [docs/schema.sql](docs/schema.sql)，与运行时建库结构保持一致，并包含跨启动复用的 `embedding_cache` 向量缓存表。
+
+### 数据库结构版本与维护
+
+- 数据库通过 `PRAGMA user_version` 记录结构版本基线（当前 `SCHEMA_VERSION=1`）；由更新版本程序创建的数据库会被直接拒绝打开，防止新旧代码混用同一数据文件。
+- 旧数据库登记结构基线前先执行外键完整性校验，校验失败不允许登记。
+- 启动时自动恢复上次中断的强制重建；结构不兼容时经确认对话框后执行强制重建：新建临时数据库、保留模型配置、通过回滚文件与完整性检查原子切换，崩溃后可恢复。
+- `clear_invalid_indexes` 仅清理应用自有的 `indexes` 目录，并带符号链接与路径逃逸防护，不触碰其他目录。
 
 ### Embedding 与语义检索
 
@@ -137,19 +144,19 @@ python main.py
 SQLite 数据库默认位置：
 
 ```text
-%LOCALAPPDATA%\ASTSystem\data\ast_system.sqlite3
+%LOCALAPPDATA%\CodeTrace_System\data\codetrace_system.sqlite3
 ```
 
 ZIP 解压缓存默认位置：
 
 ```text
-%LOCALAPPDATA%\ASTSystem\projects
+%LOCALAPPDATA%\CodeTrace_System\projects
 ```
 
 向量索引默认位置（按模型名哈希、维度和文本版本隔离）：
 
 ```text
-%LOCALAPPDATA%\ASTSystem\indexes\{project_id}\{version_id}\{model_hash}-{dimensions}-v{text_version}\index.faiss
+%LOCALAPPDATA%\CodeTrace_System\indexes\{project_id}\{version_id}\{model_hash}-{dimensions}-v{text_version}\index.faiss
 ```
 
 其中 `model_hash` 为模型名称 SHA-256 的前 12 位；NumPy 后备索引位于同一目录，文件名为 `vectors.npy`。旧索引只有通过当前配置与文本版本兼容性检查后才会用于检索。
@@ -168,7 +175,28 @@ ZIP 解压缓存默认位置：
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-当前测试集覆盖原有功能、自适应候选数、四语言语法树符号关系抽取、分批评估、程序计算可靠度、引用范围解析、完整问答流程、50,000 行 NumPy 检索、旧索引迁移和评估记录事务回滚；另有建库脚本与运行时表结构的一致性校验。
+当前测试集覆盖原有功能、自适应候选数、四语言语法树符号关系抽取、分批评估、程序计算可靠度、引用范围解析、完整问答流程、50,000 行 NumPy 检索、旧索引迁移、评估记录事务回滚，以及更新清单验签与增量组装、更新辅助进程切换和更新界面流程；另有建库脚本与运行时表结构的一致性校验。
+
+## Windows 安装与更新
+
+新增 Windows x64 发行构建（PyInstaller + Inno Setup 中文安装向导、快捷方式与卸载脚本），以及 Ed25519 签名的文件级增量更新。程序和依赖随发行包交付，用户无需安装 Python；模型 API 仍需用户自行配置。
+
+单实例与安装布局：
+
+- 程序通过 `QLockFile` 实例锁防止重复启动；同时创建 Windows 命名互斥体，供安装、卸载程序请求正在运行的实例正常退出。
+- 发行安装采用「安装根目录/versions/<版本>/」布局，并以 `current.json` 记录当前版本；启动成功后写入随机 nonce 握手文件，通知更新辅助程序新版本已正常运行。
+
+更新流程与安全约束：
+
+- 更新清单先做 Ed25519 验签再解析；严格校验平台、语义化版本、数据库策略与路径安全（拒绝路径穿越、保留名和符号链接），下载仅信任更新站点的 HTTPS 直连，禁止重定向与附加参数。
+- 增量组装时本地未变化的文件直接复用，只下载缺失或损坏的文件；`.part` 临时文件失败即清理；组装完成后进行整目录校验再原子发布，普通更新保留本机数据。
+- 更新辅助进程等待主程序正常退出（不强制结束进程）后校验暂存目录并切换版本指针，异常时自动回滚。
+- 程序每日自动检查一次更新，帮助菜单提供「检查更新」和「关于」；更新使用独立任务控制器，不取消进行中的业务任务。开发源码默认不启用远程更新，正式构建需配置发行公钥。
+- `main.py --runtime-smoke <目录>` 提供无头启动自检（四语言解析、FAISS/NumPy、Qt、SQLite、Ed25519 等逐项验证），用于构建验收。
+
+更新通过 `updates.uniquelu.cn` 独立静态站点发布：`releases/<版本>/` 目录上传后不可变，`stable.json` 以先传临时名再服务器改名的方式原子替换，保证用户不会读到半截清单。服务器 DNS、HTTPS 和发布文件上传需由站点管理员完成。
+
+构建锁、安装及发布步骤见 [安装与持续发布说明](docs/installation_updates.md)。当前功能必须在干净 Windows 环境和正式更新站点完成端到端验收后再对外发布。
 
 ## 相关文件
 
@@ -185,6 +213,14 @@ ZIP 解压缓存默认位置：
 - `app/task_control.py`：单任务控制器、协作取消及线程生命周期。
 - `app/workflows.py`：后台导入、向量化、检索、问答和连接测试流程。
 - `app/parser_service.py`：Tree-sitter 语法树解析、结构化代码块提取和固定行后备分块。
+- `app/storage_paths.py`：统一应用数据目录、数据库与索引路径。
+- `app/database_upgrade.py`：数据库结构版本检查、强制重建与无效索引清理。
+- `app/installation.py`：发行安装布局、版本指针与启动成功握手。
+- `app/update_core.py`：更新清单验签、增量组装与发布逻辑（不依赖 Qt）。
+- `app/release.py`：版本号、更新站点地址与发行公钥注入点。
+- `app/runtime_smoke.py`：`--runtime-smoke` 无头启动自检。
+- `ui/update_manager.py`：检查更新界面、每日自动检查与更新流程控制。
+- `tools/`、`packaging/`：Windows 构建、发布签名脚本、更新辅助程序与 Inno Setup 安装向导。
 - `ui/notice_dialog.py`：与应用主题一致的信息提示对话框。
 - `docs/VERSION_UPDATE.md`：本次版本的主要功能与界面更新说明。
 - `docs/schema.sql`：可独立执行的 SQLite 建库脚本。

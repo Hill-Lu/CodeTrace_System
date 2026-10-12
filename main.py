@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, QSettings, QRect, QSize, QTimer, QEvent
+from PySide6.QtCore import Qt, QSettings, QRect, QSize, QTimer, QEvent, QLockFile
 from PySide6.QtGui import QAction, QColor, QFont, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.database import Repository
+from app.storage_paths import application_data_dir, DATABASE_FILENAME
 from app.model_settings import ModelSettings, migrate_model_settings
 from app.project_service import ProjectService
 from app.embedding_service import EmbeddingService
@@ -285,8 +286,8 @@ class CodeLensWindow(QMainWindow):
         super().__init__()
         self.settings = QSettings("ASTSystem", "CodeLens")
         self.project_root: Path | None = None
-        app_data = Path.home() / "AppData" / "Local" / "ASTSystem"
-        self.repository = Repository(app_data / "data" / "ast_system.sqlite3")
+        app_data = application_data_dir()
+        self.repository = Repository(app_data / "data" / DATABASE_FILENAME)
         try:
             migrate_model_settings(self.repository, self.settings)
         except Exception:
@@ -303,6 +304,8 @@ class CodeLensWindow(QMainWindow):
         self._answer_busy = False
         self._embedding_progress_state = {"total": 0, "reused": 0, "generated": 0, "remaining": 0}
         self.tasks = TaskController(self)
+        from ui.update_manager import UpdateManager
+        self.updates = UpdateManager(self)
         self._closing = False
         self._guide_dialog: QuickStartDialog | None = None
         self.project_display_name = ""
@@ -328,6 +331,7 @@ class CodeLensWindow(QMainWindow):
         self.chat_panel.stop_requested.connect(self.cancel_current_task)
         self.statusBar().showMessage("请选择一个项目目录开始")
         QTimer.singleShot(0, self.maybe_show_guide)
+        QTimer.singleShot(0, lambda: self.updates.check(manual=False))
 
     def _build_menu(self) -> None:
         menu = self.menuBar().addMenu("项目")
@@ -367,6 +371,11 @@ class CodeLensWindow(QMainWindow):
         guide_action = self.menuBar().addAction("新手指南")
         guide_action.setShortcut("F1")
         guide_action.triggered.connect(self.open_guide)
+        help_menu = self.menuBar().addMenu("帮助")
+        help_menu.addAction("检查更新", lambda: self.updates.check(manual=True))
+        from app.release import VERSION
+        help_menu.addAction("关于", lambda: QMessageBox.information(
+            self, "关于 CodeTrace System", f"CodeTrace System {VERSION}\n结构化代码检索与可追溯问答\n更新站点：updates.uniquelu.cn"))
 
         self.header = AppHeader()
         self.header.panel_toggled.connect(self.toggle_panel)
@@ -825,6 +834,11 @@ class CodeLensWindow(QMainWindow):
         self._on_splitter_moved(0, 0)
 
     def closeEvent(self, event) -> None:
+        if self.updates.jobs.busy:
+            event.ignore()
+            self._closing = True
+            self.updates.jobs.shutdown()
+            return
         if self.tasks.busy:
             event.ignore()
             self._closing = True
@@ -835,7 +849,9 @@ class CodeLensWindow(QMainWindow):
         # 顶层 QDialog 不会随父窗口 close 自动关闭；先结束其模态循环。
         for dialog in self.findChildren(QDialog):
             if dialog.isVisible():
-                dialog.reject()
+                # Entire-app shutdown must end even the guide's modal loop; this
+                # does not mark it completed or enable its ordinary close button.
+                QDialog.done(dialog, QDialog.DialogCode.Rejected)
         self._save_layout()
         super().closeEvent(event)
 
@@ -1687,12 +1703,42 @@ class CodeLensWindow(QMainWindow):
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setApplicationName("AST System")
+    app.setApplicationName("CodeTrace System")
     app.setOrganizationName("ASTSystem")
+    data = application_data_dir()
+    data.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(data / "instance.lock"))
+    if not lock.tryLock(0):
+        QMessageBox.information(None, "CodeTrace System", "程序已经运行，请切换到已打开的窗口。")
+        return 0
+    import ctypes
+    # Installer/uninstaller use this mutex to ask for normal exit, never forced closure.
+    ctypes.windll.kernel32.CreateMutexW.restype = ctypes.c_void_p
+    install_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "CodeTraceSystem.Running")
+    from app.database_upgrade import database_version, rebuild_database, clear_invalid_indexes, recover_interrupted_rebuild
+    from app.release import SCHEMA_VERSION, COMPATIBLE_SCHEMA_VERSIONS
+    database = data / "data" / DATABASE_FILENAME
+    recover_interrupted_rebuild(database)
+    version = database_version(database)
+    if version > SCHEMA_VERSION:
+        QMessageBox.critical(None, "数据库版本不兼容", "本机数据库由更新版本创建，请安装兼容的新版本。未修改任何数据。")
+        return 1
+    # Baseline 0/1 is compatible. Future releases must explicitly add local upgrade rules.
+    if database.exists() and version not in COMPATIBLE_SCHEMA_VERSIONS:
+        reply = QMessageBox.warning(None, "数据库升级确认", "此版本需要重建本机数据库，将删除项目、版本、聊天及向量数据，仅保留模型配置。原始项目和 ZIP 源码副本保留。是否继续？", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return 1
+        rebuild_database(database, confirmed=True)
+        clear_invalid_indexes(data)
     window = CodeLensWindow()
     window.show()
+    from app.installation import report_startup_success
+    QTimer.singleShot(0, report_startup_success)
     return app.exec()
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--runtime-smoke":
+        from app.runtime_smoke import run
+        raise SystemExit(run(sys.argv[2]))
     raise SystemExit(main())

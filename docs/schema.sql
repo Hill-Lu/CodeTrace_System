@@ -1,6 +1,8 @@
 -- AST System SQLite 数据库初始化脚本
--- 数据库文件默认位置：%LOCALAPPDATA%\ASTSystem\data\ast_system.sqlite3
+-- 数据库文件默认位置：%LOCALAPPDATA%\CodeTrace_System\data\codetrace_system.sqlite3
 PRAGMA foreign_keys = ON;
+-- Runtime registers schema baseline 1 after validating legacy tables.
+PRAGMA user_version = 1;
 
 CREATE TABLE IF NOT EXISTS projects (
     project_id TEXT PRIMARY KEY,

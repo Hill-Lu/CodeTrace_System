@@ -7,3 +7,4 @@ tree-sitter-typescript==0.23.2
 openai>=1.0
 numpy>=1.26
 faiss-cpu>=1.8
+cryptography>=44,<47
