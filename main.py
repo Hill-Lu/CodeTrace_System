@@ -1703,6 +1703,8 @@ class CodeLensWindow(QMainWindow):
 
 def main() -> int:
     app = QApplication(sys.argv)
+    from ui.application_icon import apply_application_icon
+    apply_application_icon(app)
     app.setApplicationName("CodeTrace System")
     app.setOrganizationName("ASTSystem")
     data = application_data_dir()

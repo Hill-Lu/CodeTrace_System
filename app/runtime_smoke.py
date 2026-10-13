@@ -22,6 +22,13 @@ def run(report_path):
     app = QApplication.instance() or QApplication([])
     widget = QWidget(); widget.resize(320, 200); widget.show(); app.processEvents(); widget.close()
     results["qt_widgets"] = True
+    from ui.application_icon import apply_application_icon
+    from PySide6.QtWidgets import QMessageBox
+    apply_application_icon(app)
+    results["application_icon"] = not app.windowIcon().isNull()
+    dialog = QMessageBox()
+    results["dialog_icon"] = not dialog.windowIcon().isNull()
+    dialog.close()
     results["ssl"] = bool(ssl.create_default_context())
     results["sqlite"] = bool(sqlite3.sqlite_version)
     results["openai_sdk"] = bool(openai.__version__)

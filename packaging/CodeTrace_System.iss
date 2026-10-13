@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.0.2"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\release-output\install"
@@ -36,7 +36,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "codetrace-install.marker"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\codetrace-install.marker"; DestDir: "{app}"; Flags: uninsneveruninstall
 [Icons]
-Name: "{autodesktop}\CodeTrace System"; Filename: "{app}\CodeTrace_System.exe"; Tasks: desktopicon
+Name: "{autodesktop}\CodeTrace System"; Filename: "{app}\CodeTrace_System.exe"; IconFilename: "{app}\CodeTrace_System.exe"; Tasks: desktopicon
 Name: "{userprograms}\CodeTrace System\CodeTrace System"; Filename: "{app}\CodeTrace_System.exe"
 Name: "{userprograms}\CodeTrace System\卸载 CodeTrace System"; Filename: "{uninstallexe}"
 [Run]

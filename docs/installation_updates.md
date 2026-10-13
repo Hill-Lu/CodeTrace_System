@@ -28,7 +28,7 @@ python tools/release.py keygen --directory C:\Users\发布者\.codetrace-release
 首次安装与每次发版使用同一公钥。更新 `app/release.py` 中 VERSION，更新说明写入 UTF-8 文本。执行：
 
 ```powershell
-python tools/release.py publish --private-key C:\Users\发布者\.codetrace-release\release.private.key --app-directory release-output/install/versions/1.0.0 --bootstrap-directory release-output/install --installer release-output/CodeTrace_System-1.0.0-Setup.exe --notes docs/release-notes.txt --output release-output/site
+python tools/release.py publish --private-key C:\Users\发布者\.codetrace-release\release.private.key --app-directory release-output/install/versions/1.0.2 --bootstrap-directory release-output/install --installer release-output/CodeTrace_System-1.0.2-Setup.exe --notes docs/release-notes.txt --output release-output/site
 ```
 
 发布工具拒绝覆盖相同版本。上传 `releases/<版本>/` 全部文件并核验可访问后，再上传临时 `stable.json.next`，服务器执行同目录原子改名为 `stable.json`。`stable.json` 不缓存，版本文件不可变且可长期缓存。不把密钥或用户数据放到网站目录。客户端只接受该 HTTPS 域名，拒绝下载重定向、重复路径、Windows 特殊名称及路径穿越。
@@ -54,3 +54,11 @@ python tools/release.py publish --private-key C:\Users\发布者\.codetrace-rele
 在没有 Python 的干净 Windows 10/11 x64 虚拟机中安装，验证四种语言、FAISS/NumPy、模型请求、源码定位、快捷方式、卸载以及中文和空格路径。用两个正式签名版本测试更新、断网、取消、文件损坏、签名错误、空间不足、忙碌任务、启动失败及数据库确认/取消。当前自动化测试只证明其覆盖分支，不能代替真实服务器和干净系统验收。
 
 部署 DNS/证书及服务端文件需要站点管理员操作，构建工具不登录宝塔。版本发布前检查许可与运行库交付要求。安装未携带任何付费模型凭据。
+
+## 1.0.1 图标与发布
+
+应用图标嵌入固定启动器和版本化主程序，桌面快捷方式引用固定启动器的内嵌图标。原正式 1.0.0 快捷方式可随启动器更新获得新图标。服务器上传顺序和验收步骤见 [1.0.1 发布操作](RELEASE_1.0.1.md)。
+
+## 1.0.2 修复
+
+旧更新器收尾占用、窗口图标及诊断修复见 [1.0.2 发布说明](RELEASE_1.0.2.md)。

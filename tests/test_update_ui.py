@@ -35,7 +35,8 @@ class UpdateUiTests(TestCase):
             self.manager.jobs.state = "idle"
             self.manager.jobs.thread = None
         message.exec.side_effect = settle_inside_modal
-        with patch("ui.update_manager.QMessageBox", return_value=message), patch("ui.update_manager.QTimer.singleShot") as schedule:
+        # Keep the 1.0.0 -> 1.0.1 fixture independent of the current release.
+        with patch("ui.update_manager.VERSION", "1.0.0"), patch("ui.update_manager.QMessageBox", return_value=message), patch("ui.update_manager.QTimer.singleShot") as schedule:
             self.manager._result("update-check", "success", {"manifest": manifest({"CodeTraceApp.exe": b"app"}), "envelope": b"{}", "download_size": 3})
             self.assertFalse(self.manager.download_pending)
             schedule.assert_called_once_with(0, self.manager.download)

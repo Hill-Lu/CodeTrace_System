@@ -51,7 +51,10 @@ def main():
     targets = [("main.py", "CodeTraceApp", False), ("tools/launcher.py", "CodeTrace_System", True), ("tools/updater.py", "CodeTraceUpdater", True)]
     for script, name, onefile in ([] if args.assemble_only else targets):
         command = [*common, "--name", name, "--onefile" if onefile else "--onedir"]
+        if name in ("CodeTraceApp", "CodeTrace_System"):
+            command += ["--icon", ROOT / "packaging" / "assets" / "CodeTrace_System.ico"]
         if script == "main.py":
+            command += ["--add-data", str(ROOT / "packaging" / "assets" / "CodeTrace_System.ico") + os.pathsep + "assets"]
             for package in ("tree_sitter", "tree_sitter_python", "tree_sitter_java", "tree_sitter_javascript", "tree_sitter_typescript", "faiss", "numpy", "cryptography"):
                 command += ["--collect-all", package]
         command += ["--exclude-module", "PySide6.QtWebEngineCore", "--exclude-module", "PySide6.QtWebEngineWidgets", ROOT / script]
