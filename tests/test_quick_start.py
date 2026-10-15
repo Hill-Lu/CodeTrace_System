@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
 from app.database import Repository
@@ -46,8 +46,9 @@ class QuickStartTests(unittest.TestCase):
             self.assertTrue(guide.isVisible())
             api_dialog.assert_not_called()
         guide.reject()
-        self.assertTrue(guide.isVisible())
+        self.assertFalse(guide.isVisible())
         self.assertFalse(should_show_guide(self.settings))
+        self.window.open_guide()
         guide.navigation.setCurrentRow(len(PAGES) - 1)
         guide.next.click()
         self.assertFalse(guide.isVisible())
@@ -66,6 +67,8 @@ class QuickStartTests(unittest.TestCase):
         guide.navigation.setCurrentRow(3)
         guide.show_on_start.setChecked(True)
         guide.close()
+        self.assertFalse(guide.isVisible())
+        self.assertTrue(guide.windowFlags() & Qt.WindowType.WindowCloseButtonHint)
         reloaded = QSettings(self.settings.fileName(), QSettings.Format.IniFormat)
         self.assertTrue(should_show_guide(reloaded))
         reopened = QuickStartDialog(reloaded, lambda: {}, self.window)

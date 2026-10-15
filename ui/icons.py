@@ -52,6 +52,10 @@ def _pixmap(name: str, color: str, size: int) -> QPixmap:
         path.lineTo(point(18.5, 3.5))
         path.lineTo(point(13.5, 5.5))
         painter.drawPath(path)
+    elif name == "history":
+        painter.drawArc(_rect(painter, 4, 4, 16, 16, scale), 135 * 16, -315 * 16)
+        painter.drawPolyline([point(3, 4), point(3, 9), point(8, 9)])
+        painter.drawPolyline([point(12, 7), point(12, 12), point(15.5, 14)])
     elif name == "bolt":
         path = QPainterPath(point(13.5, 2.5))
         for x, y in ((6.5, 13.5), (11, 13.5), (10.5, 21.5), (17.5, 10.5), (13, 10.5)):

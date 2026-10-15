@@ -47,8 +47,21 @@ class ProjectService:
             project_id = project["project_id"] if project else str(uuid4())
             target = self.storage_root / "projects" / project_id / digest
             marker = target / ".extract_complete"
+            missing_workspace = False
+            if project and marker.exists():
+                for version in self.repository.list_versions(project_id):
+                    old_workspace = Path(version["workspace_path"])
+                    if not old_workspace.is_relative_to(target):
+                        continue
+                    try:
+                        if not old_workspace.is_dir():
+                            # stat 区分目录丢失与无权限，后者应报错而非清理缓存。
+                            old_workspace.stat()
+                            missing_workspace = True
+                    except (FileNotFoundError, NotADirectoryError):
+                        missing_workspace = True
             # A previous interrupted import can leave a partial directory. Rebuild it.
-            if not marker.exists():
+            if not marker.exists() or missing_workspace:
                 if target.exists():
                     shutil.rmtree(target, ignore_errors=True)
                 target.mkdir(parents=True, exist_ok=True)

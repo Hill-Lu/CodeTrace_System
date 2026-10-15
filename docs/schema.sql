@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS project_versions (
     FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS project_history (
+ project_id TEXT PRIMARY KEY, last_opened_at TEXT, hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1)),
+ FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS files (
     file_id TEXT PRIMARY KEY,
     version_id TEXT NOT NULL,

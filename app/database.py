@@ -22,6 +22,10 @@ CREATE TABLE IF NOT EXISTS project_versions (
  status TEXT NOT NULL CHECK(status IN ('scanning','ready','failed')), error_message TEXT, imported_at TEXT NOT NULL,
  UNIQUE(project_id, content_hash), FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS project_history (
+ project_id TEXT PRIMARY KEY, last_opened_at TEXT, hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1)),
+ FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS files (
  file_id TEXT PRIMARY KEY, version_id TEXT NOT NULL, relative_path TEXT NOT NULL, absolute_path TEXT NOT NULL,
  language TEXT NOT NULL, extension TEXT NOT NULL, size_bytes INTEGER NOT NULL, sha256 TEXT NOT NULL,
@@ -117,6 +121,7 @@ class Repository:
                 raise RuntimeError("数据库由更新版本创建，请使用兼容的新版本程序")
             conn.executescript(SCHEMA)
             self._migrate_chunk_modes(conn)
+            conn.execute("INSERT OR IGNORE INTO project_history(project_id) SELECT project_id FROM projects")
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(vector_indexes)")}
             if "text_version" not in columns:
                 conn.execute("ALTER TABLE vector_indexes ADD COLUMN text_version INTEGER NOT NULL DEFAULT 0")
@@ -476,6 +481,76 @@ class Repository:
                 "JOIN projects p ON p.project_id=pv.project_id WHERE pv.version_id=?",
                 (version_id,),
             ).fetchone()
+
+    def record_project_opened(self, project_id: str, version_id: str, opened_at: str) -> None:
+        with self.connection() as conn:
+            if conn.execute("SELECT 1 FROM project_versions WHERE project_id=? AND version_id=? AND status='ready'",
+                            (project_id, version_id)).fetchone() is None:
+                raise ValueError("找不到可用的项目版本")
+            conn.execute("INSERT INTO project_history(project_id,last_opened_at,hidden) VALUES (?,?,0) "
+                         "ON CONFLICT(project_id) DO UPDATE SET last_opened_at=excluded.last_opened_at, hidden=0",
+                         (project_id, opened_at))
+            conn.execute("UPDATE projects SET current_version_id=? WHERE project_id=?", (version_id, project_id))
+            conn.execute("INSERT INTO settings(key,value) VALUES ('session/last_version_id',?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (version_id,))
+
+    def clear_last_opened_version(self) -> None:
+        """显式关闭项目后停止启动恢复，不删除历史或项目数据。"""
+        with self.connection() as conn:
+            conn.execute("INSERT INTO settings(key,value) VALUES ('session/last_version_id','') "
+                         "ON CONFLICT(key) DO UPDATE SET value=''")
+
+    def last_opened_version(self):
+        """恢复准确的成功打开版本，不自动改选其他版本。"""
+        with self.connection() as conn:
+            saved = conn.execute("SELECT value FROM settings WHERE key='session/last_version_id'").fetchone()
+            if saved is not None:
+                version_id = saved["value"]
+            else:
+                # 兼容已有历史数据；未知打开时间的旧导入项目不自动恢复。
+                row = conn.execute(
+                    "SELECT p.current_version_id FROM projects p JOIN project_history h USING(project_id) "
+                    "WHERE h.hidden=0 AND h.last_opened_at IS NOT NULL ORDER BY h.last_opened_at DESC LIMIT 1"
+                ).fetchone()
+                version_id = row["current_version_id"] if row else None
+        return self.version_details(version_id) if version_id else None
+
+    def remove_project_history(self, project_id: str) -> None:
+        """只隐藏历史记录，保留项目、版本、索引及磁盘文件。"""
+        with self.connection() as conn:
+            conn.execute("UPDATE project_history SET hidden=1 WHERE project_id=?", (project_id,))
+            conn.execute("UPDATE settings SET value='' WHERE key='session/last_version_id' AND value IN "
+                         "(SELECT version_id FROM project_versions WHERE project_id=?)", (project_id,))
+
+    def list_project_history(self) -> list[dict]:
+        from .project_availability import project_availability
+        with self.connection() as conn:
+            projects = conn.execute(
+                "SELECT p.*, h.last_opened_at FROM projects p JOIN project_history h USING(project_id) "
+                "WHERE h.hidden=0 ORDER BY h.last_opened_at DESC, p.updated_at DESC, p.project_id"
+            ).fetchall()
+            versions = conn.execute("SELECT * FROM project_versions WHERE status='ready' ORDER BY version_number DESC").fetchall()
+        by_project = {}
+        for version in versions:
+            by_project.setdefault(version["project_id"], []).append(version)
+        result = []
+        for project in projects:
+            candidates = by_project.get(project["project_id"], [])
+            candidates = sorted(candidates, key=lambda v: v["version_id"] != project["current_version_id"])
+            checked = [(v, project_availability(v)) for v in candidates]
+            available = next((v for v, state in checked if state["available"]), None)
+            state = next((state for v, state in checked if v is available),
+                         checked[0][1] if checked else project_availability(None))
+            result.append({**dict(project), "version_id": available["version_id"] if available else None,
+                           **state})
+        return result
+
+    def project_history_empty_message(self) -> str:
+        with self.connection() as conn:
+            has_projects = conn.execute("SELECT 1 FROM projects LIMIT 1").fetchone() is not None
+        if not has_projects:
+            return "首次使用，尚未导入项目。请通过“项目 → 打开项目目录”或“导入 ZIP 项目”开始。"
+        return "项目历史为空，历史记录可能已被移除。原始文件未被删除，可通过“项目”菜单重新导入目录或 ZIP。"
 
     def list_versions(self, project_id: str):
         with self.connection() as conn:

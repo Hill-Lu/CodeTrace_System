@@ -131,8 +131,7 @@ class QuickStartDialog(QDialog):
 
     def __init__(self, settings, state_provider, parent=None):
         super().__init__(parent)
-        self._completed = False
-        self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, True)
         self.settings = settings
         self.state_provider = state_provider
         self.setWindowTitle("新手指南 · 代码语义检索工作台")
@@ -271,21 +270,9 @@ class QuickStartDialog(QDialog):
     def _next(self):
         index = self.navigation.currentRow()
         if index == len(PAGES) - 1:
-            self._completed = True
             self.accept()
         else:
             self.navigation.setCurrentRow(index + 1)
-
-    def reject(self) -> None:
-        """指南只能通过最后一页的“完成指南”结束。"""
-        if self._completed:
-            super().reject()
-
-    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
-        if self._completed:
-            event.accept()
-        else:
-            event.ignore()
 
     def _save_preference(self, checked):
         self.settings.setValue("guide/show_on_start", checked)

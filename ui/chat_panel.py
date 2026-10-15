@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QDialog,
     QMenu,
-    QComboBox,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
@@ -28,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from .icons import icon
+from .combo_box import RoundedComboBox
 from .theme import ACCENT, current_colors, set_tone
 
 
@@ -271,7 +271,7 @@ class WelcomeCard(QFrame):
 
     example_requested = Signal(str)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, project_ready: bool = True) -> None:
         super().__init__(parent)
         self.setObjectName("chatWelcomeCard")
         layout = QVBoxLayout(self)
@@ -282,19 +282,26 @@ class WelcomeCard(QFrame):
         icon_label.setPixmap(icon("robot", ACCENT, 28).pixmap(28, 28))
         icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(icon_label, 0, Qt.AlignmentFlag.AlignHCenter)
-        title = QLabel("你好，我可以帮你理解这个项目")
+        title = QLabel("你好，我可以帮你理解这个项目" if project_ready else "准备好后，开始理解代码")
+        title.setWordWrap(True)
         title.setObjectName("chatWelcomeTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title)
-        intro = QLabel("检索代码结构、分析调用关系，并用可追溯证据回答问题。")
+        intro = QLabel("检索代码结构、分析调用关系，并用可追溯证据回答问题。" if project_ready
+                       else "先在中间打开项目，再按下面的步骤准备代码问答。")
         intro.setObjectName("mutedLabel")
         intro.setWordWrap(True)
         intro.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(intro)
-        for text in ("代码检索与调用链分析", "Bug 定位与实现逻辑解释", "引用证据与源码定位"):
-            item = QLabel(f"✓  {text}")
+        items = (("代码检索与调用链分析", "Bug 定位与实现逻辑解释", "引用证据与源码定位") if project_ready
+                 else ("1  导入项目，浏览源码", "2  配置模型，生成向量", "3  提问，并查看引用证据"))
+        for text in items:
+            item = QLabel(f"✓  {text}" if project_ready else text)
             item.setObjectName("chatWelcomeItem")
+            item.setWordWrap(True)
             layout.addWidget(item)
+        if not project_ready:
+            return
         examples = QHBoxLayout()
         examples.setSpacing(6)
         for question in ("这个项目的用户登录流程在哪里？", "这里的核心调用链是什么？"):
@@ -502,7 +509,8 @@ class ChatPanel(QWidget):
         shortcut_hint.setObjectName("mutedLabel")
         actions.addWidget(shortcut_hint)
         actions.addStretch()
-        self.mode_selector = QComboBox()
+        self.mode_selector = RoundedComboBox()
+        self.mode_selector.setObjectName("analysisModeSelector")
         self.mode_selector.addItem("标准分析", "standard")
         self.mode_selector.addItem("深入分析", "deep")
         self.mode_selector.setToolTip("标准适合定位和单一方法；深入适合调用链、架构和跨文件问题")
@@ -760,9 +768,9 @@ class ChatPanel(QWidget):
         self._stream_label = None
         self._stream_parts = []
 
-    def reset_hint(self, text: str) -> None:
+    def reset_hint(self, text: str, *, project_ready: bool = True) -> None:
         self._clear_feed()
-        self._welcome = WelcomeCard()
+        self._welcome = WelcomeCard(project_ready=project_ready)
         self._welcome.example_requested.connect(self._set_example_question)
         self._add_row(self._welcome, None)
 

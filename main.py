@@ -11,12 +11,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, QSettings, QRect, QSize, QTimer, QEvent, QLockFile
-from PySide6.QtGui import QAction, QColor, QFont, QPainter, QTextCursor
+from PySide6.QtCore import Qt, QSettings, QRect, QSize, QTimer, QEvent, QLockFile, QUrl
+from PySide6.QtGui import QAction, QColor, QFont, QPainter, QTextCursor, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
-    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -24,6 +23,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QMenu,
     QPushButton,
     QPlainTextEdit,
     QSplitter,
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QSizePolicy,
     QSplitterHandle,
+    QStackedWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -43,10 +44,12 @@ from app.database import Repository
 from app.storage_paths import application_data_dir, DATABASE_FILENAME
 from app.model_settings import ModelSettings, migrate_model_settings
 from app.project_service import ProjectService
+from app.project_availability import project_availability
 from app.embedding_service import EmbeddingService
 from app.chat_service import ChatService, build_evidence_context, evidence_level
 from app.vector_service import VectorService
 from ui.chat_panel import ChatPanel
+from ui.combo_box import RoundedComboBox
 from ui.code_highlighter import CodeHighlighter, HighlightTheme, language_for_path
 from ui.failed_files_dialog import FailedFilesDialog
 from ui.app_header import AppHeader
@@ -72,9 +75,80 @@ class CompactFileTree(QTreeWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setIndentation(12)
+        self.setIndentation(18)
         self.setIconSize(QSize(16, 16))
         self.setUniformRowHeights(True)
+        self.setHeaderHidden(True)
+        self._expanded_before_filter = None
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._context_menu)
+
+    def items(self):
+        def walk(item):
+            yield item
+            for index in range(item.childCount()):
+                yield from walk(item.child(index))
+        for index in range(self.topLevelItemCount()):
+            yield from walk(self.topLevelItem(index))
+
+    def filter_paths(self, text):
+        query = text.strip().replace("\\", "/").casefold()
+        if query and self._expanded_before_filter is None:
+            self._expanded_before_filter = {
+                item.data(0, Qt.ItemDataRole.UserRole) for item in self.items() if item.isExpanded()}
+        if not query:
+            for item in self.items():
+                item.setHidden(False)
+                if self._expanded_before_filter is not None:
+                    item.setExpanded(item.data(0, Qt.ItemDataRole.UserRole) in self._expanded_before_filter)
+            self._expanded_before_filter = None
+            return
+        root = self.topLevelItem(0)
+        if root is None:
+            return
+        root_path = Path(root.data(0, Qt.ItemDataRole.UserRole))
+        def visit(item):
+            path = Path(item.data(0, Qt.ItemDataRole.UserRole))
+            relative = path.relative_to(root_path).as_posix()
+            matched = item is not root and query in relative.casefold()
+            child_matches = [visit(item.child(i)) for i in range(item.childCount())]
+            visible = matched or any(child_matches)
+            item.setHidden(not visible)
+            item.setExpanded(any(child_matches))
+            return visible
+        visit(root)
+
+    def open_match(self):
+        visible_files = [item for item in self.items()
+                         if not item.isHidden() and Path(item.data(0, Qt.ItemDataRole.UserRole)).is_file()]
+        current = self.currentItem()
+        item = current if current in visible_files else next(iter(visible_files), None)
+        if item is not None:
+            self.setCurrentItem(item)
+            self.scrollToItem(item)
+            self.itemActivated.emit(item, 0)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            watched.clear()
+            return True
+        return super().eventFilter(watched, event)
+
+    def _context_menu(self, position):
+        item = self.itemAt(position)
+        if item is None:
+            return
+        self.setCurrentItem(item)
+        path = Path(item.data(0, Qt.ItemDataRole.UserRole))
+        root = Path(self.topLevelItem(0).data(0, Qt.ItemDataRole.UserRole))
+        menu = QMenu(self)
+        if path.is_file():
+            menu.addAction("打开文件", lambda: self.itemActivated.emit(item, 0))
+        menu.addAction("复制相对路径", lambda: QApplication.clipboard().setText(path.relative_to(root).as_posix()))
+        menu.addAction("复制完整路径", lambda: QApplication.clipboard().setText(str(path.absolute())))
+        menu.addSeparator()
+        menu.addAction("打开所在目录", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))))
+        menu.exec(self.viewport().mapToGlobal(position))
 
 def section_heading(text: str, icon_name: str) -> QWidget:
     """带小图标的区块标题，用于各面板顶部。"""
@@ -280,6 +354,8 @@ class CascadeSplitter(QSplitter):
 class CodeLensWindow(QMainWindow):
     # 首次打开时三个工作区的默认宽度：项目区、代码区、问答区。
     DEFAULT_PANEL_SIZES = (290, 720, 450)
+    MIN_PANEL_WIDTHS = (240, 480, 360)
+    LAYOUT_SIZING_VERSION = 1
     MIN_WINDOW_WIDTH = 1280
 
     def __init__(self) -> None:
@@ -330,7 +406,7 @@ class CodeLensWindow(QMainWindow):
         self.tasks.shutdown_ready.connect(self.close)
         self.chat_panel.stop_requested.connect(self.cancel_current_task)
         self.statusBar().showMessage("请选择一个项目目录开始")
-        QTimer.singleShot(0, self.maybe_show_guide)
+        QTimer.singleShot(0, self._restore_last_project)
         QTimer.singleShot(0, lambda: self.updates.check(manual=False))
 
     def _build_menu(self) -> None:
@@ -344,15 +420,29 @@ class CodeLensWindow(QMainWindow):
         zip_action.setIcon(icon("archive", "#46566E"))
         zip_action.triggered.connect(self.import_zip)
         menu.addAction(zip_action)
+        project_history_action = QAction("项目历史", self)
+        project_history_action.setIcon(icon("history", "#46566E"))
+        project_history_action.triggered.connect(self.show_project_history)
+        menu.addAction(project_history_action)
+        self.close_project_action = QAction("关闭当前项目", self)
+        self.close_project_action.setIcon(icon("close", "#46566E"))
+        self.close_project_action.setEnabled(False)
+        self.close_project_action.triggered.connect(self.close_current_project)
+        menu.addAction(self.close_project_action)
+        self._task_actions.append(project_history_action)
         vector_action = QAction("生成当前版本向量", self)
         vector_action.setIcon(icon("bolt", "#46566E"))
         vector_action.triggered.connect(self.start_embedding)
         menu.addAction(vector_action)
         rescan_action = QAction("重新扫描当前版本", self)
+        self.rescan_action = rescan_action
+        rescan_action.setEnabled(False)
         rescan_action.setIcon(icon("refresh", "#46566E"))
         rescan_action.triggered.connect(self.rescan_current_version)
         menu.addAction(rescan_action)
         history_action = QAction("查看版本历史", self)
+        self.history_action = history_action
+        history_action.setEnabled(False)
         history_action.setIcon(icon("layers", "#46566E"))
         history_action.triggered.connect(self.show_version_history)
         menu.addAction(history_action)
@@ -425,9 +515,11 @@ class CodeLensWindow(QMainWindow):
         ]
         for widget in self.panel_widgets:
             self.main_splitter.addWidget(widget)
-        self.main_splitter.setStretchFactor(0, 1)
-        self.main_splitter.setStretchFactor(1, 3)
-        self.main_splitter.setStretchFactor(2, 2)
+        # QSplitter 会将 stretch factor 与初始宽度相乘；统一为 1，
+        # 才能按 setSizes 的三栏比例缩放，避免代码区被二次放大。
+        for index, widget in enumerate(self.panel_widgets):
+            self.main_splitter.setStretchFactor(index, 1)
+            widget.setMinimumWidth(self.MIN_PANEL_WIDTHS[index])
         self.main_splitter.setCollapsible(0, True)
         self.main_splitter.setCollapsible(1, False)
         self.main_splitter.setCollapsible(2, True)
@@ -436,8 +528,8 @@ class CodeLensWindow(QMainWindow):
         content_layout.addWidget(self.main_splitter)
         root.addWidget(self.content_host, 1)
 
-        # 代码区的最小宽度以当前真实布局为准，左右面板继续使用各自的自然最小尺寸。
-        self._code_panel_min_width = max(480, self.panel_widgets[1].minimumSizeHint().width())
+        # 空状态和工作状态共用尺寸下限，内容切换不改变三栏分配。
+        self._code_panel_min_width = self.MIN_PANEL_WIDTHS[1]
         self.panel_widgets[1].setMinimumWidth(self._code_panel_min_width)
         # Keep enough horizontal room for the answer text and evidence
         # explanations; the splitter can still be dragged wider or hidden.
@@ -515,32 +607,102 @@ class CodeLensWindow(QMainWindow):
         heading = QHBoxLayout()
         heading.addWidget(section_heading("项目文件", "folder"))
         heading.addStretch()
-        open_button = QPushButton(icon("folder", "#FFFFFF", 15), " 导入")
-        self.open_button = open_button
-        open_button.setMenu(self._project_menu())
-        heading.addWidget(open_button)
         layout.addLayout(heading)
         self.file_tree = CompactFileTree()
-        self.file_tree.setHeaderLabels(["文件与目录"])
+        filter_row = QHBoxLayout()
+        self.file_filter = QLineEdit()
+        self.file_filter.setPlaceholderText("筛选文件名或路径")
+        self.file_filter.setClearButtonEnabled(True)
+        self.file_filter.setToolTip("输入文件名或相对路径；Enter 打开匹配文件，Esc 清除筛选")
+        self.file_filter.textChanged.connect(self.file_tree.filter_paths)
+        self.file_filter.returnPressed.connect(self.file_tree.open_match)
+        self.file_filter.installEventFilter(self.file_tree)
+        filter_row.addWidget(self.file_filter, 1)
+        layout.addLayout(filter_row)
+        self.tree_toggle_button = QPushButton("展开全部")
+        self.tree_toggle_button.setObjectName("ghostButton")
+        self.tree_toggle_button.setToolTip("展开全部目录")
+        self.tree_toggle_button.clicked.connect(self._toggle_tree_expansion)
+        layout.addWidget(self.tree_toggle_button)
+        self.file_tree.itemExpanded.connect(self._sync_tree_toggle)
+        self.file_tree.itemCollapsed.connect(self._sync_tree_toggle)
+        self.file_filter.textChanged.connect(self._sync_tree_toggle)
         self.file_tree.itemClicked.connect(self.on_file_selected)
-        layout.addWidget(self.file_tree, 1)
+        self.file_tree.itemActivated.connect(self.on_file_selected)
+        self.project_stack = QStackedWidget()
+        self.project_empty = QWidget()
+        empty_layout = QVBoxLayout(self.project_empty)
+        empty_layout.addStretch()
+        for text in ("尚未打开项目", "导入目录或 ZIP 后，\n在这里浏览项目文件。", "已有项目可从“项目历史”恢复。"):
+            label = QLabel(text)
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setObjectName("mutedLabel")
+            empty_layout.addWidget(label)
+        empty_layout.addStretch()
+        self.project_stack.addWidget(self.project_empty)
+        self.project_stack.addWidget(self.file_tree)
+        layout.addWidget(self.project_stack, 1)
+        self.file_filter.hide()
+        self.tree_toggle_button.hide()
+        self.version_section = QWidget()
+        version_layout = QVBoxLayout(self.version_section)
+        version_layout.setContentsMargins(0, 0, 0, 0)
+        version_layout.setSpacing(6)
+        layout.addWidget(self.version_section)
+        self.version_section.hide()
         version_row = QHBoxLayout()
         version_row.addWidget(QLabel("版本"))
-        self.version_selector = QComboBox()
+        version_row.addStretch()
+        self.version_count_label = QLabel("共 0 个版本")
+        self.version_count_label.setObjectName("mutedLabel")
+        version_row.addWidget(self.version_count_label)
+        version_layout.addLayout(version_row)
+        self.version_selector = RoundedComboBox()
+        self.version_selector.setObjectName("versionSelector")
+        self.version_selector.setMinimumWidth(0)
+        self.version_selector.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.version_selector.setPlaceholderText("请先导入项目")
+        self.version_selector.setEnabled(False)
         self.version_selector.currentIndexChanged.connect(self.on_version_selected)
-        version_row.addWidget(self.version_selector, 1)
+        self.version_selector.currentIndexChanged.connect(self._update_version_tooltip)
+        version_layout.addWidget(self.version_selector)
+        version_actions = QHBoxLayout()
+        self.version_history_button = QPushButton("版本历史")
+        self.version_history_button.setObjectName("ghostButton")
+        self.version_history_button.setEnabled(False)
+        self.version_history_button.clicked.connect(self.show_version_history)
+        version_actions.addWidget(self.version_history_button, 1)
         rescan_button = QPushButton("重新扫描")
         self.rescan_button = rescan_button
+        rescan_button.setEnabled(False)
         rescan_button.setObjectName("ghostButton")
         rescan_button.setIcon(icon("refresh", "#46566E", 15))
         rescan_button.clicked.connect(self.rescan_current_version)
-        version_row.addWidget(rescan_button)
-        layout.addLayout(version_row)
+        version_actions.addWidget(rescan_button, 1)
+        version_layout.addLayout(version_actions)
         info = QLabel("支持：Python、Java、JavaScript、TypeScript")
         info.setObjectName("mutedLabel")
         info.setWordWrap(True)
         layout.addWidget(info)
         return panel
+
+    def _tree_fully_expanded(self) -> bool:
+        directories = [item for item in self.file_tree.items()
+                       if item.childCount() and not item.isHidden()]
+        return bool(directories) and all(item.isExpanded() for item in directories)
+
+    def _sync_tree_toggle(self, *_args) -> None:
+        text = "收起全部" if self._tree_fully_expanded() else "展开全部"
+        self.tree_toggle_button.setText(text)
+        self.tree_toggle_button.setToolTip(text + "目录")
+
+    def _toggle_tree_expansion(self) -> None:
+        if self._tree_fully_expanded():
+            self.file_tree.collapseAll()
+        else:
+            self.file_tree.expandAll()
+        self._sync_tree_toggle()
 
     def _build_code_panel(self) -> QWidget:
         # 使用垂直分隔条，让源码区域和代码块表格可以按需调整或折叠。
@@ -652,7 +814,46 @@ class CodeLensWindow(QMainWindow):
         self.code_splitter.setCollapsible(1, True)
         # 代码块结果保留为可展开的追溯证据，默认折叠，主视图优先展示源码。
         self.code_splitter.setSizes([760, 24])
-        layout.addWidget(self.code_splitter, 1)
+        self.code_stack = QStackedWidget()
+        self.code_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self.code_stack.setMinimumWidth(0)
+        self.code_empty = QWidget()
+        empty_layout = QVBoxLayout(self.code_empty)
+        empty_layout.setContentsMargins(24, 24, 24, 24)
+        empty_layout.setSpacing(12)
+        empty_layout.addStretch()
+        title = QLabel("从一个项目开始")
+        title.setObjectName("emptyStateTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(title)
+        description = QLabel("导入源码，浏览代码结构，再用自然语言检索与提问。\n也可以从项目历史继续上次的工作。")
+        description.setWordWrap(True)
+        description.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        description.setObjectName("mutedLabel")
+        empty_layout.addWidget(description)
+        self.empty_project_buttons = []
+        for text, icon_name, callback in (("打开项目目录", "folder", self.open_project),
+                                          ("导入 ZIP 项目", "archive", self.import_zip),
+                                          ("项目历史", "history", self.show_project_history)):
+            button = QPushButton(text)
+            button.setIcon(icon(icon_name, "#FFFFFF" if icon_name == "folder" else "#46566E"))
+            if icon_name != "folder":
+                button.setObjectName("ghostButton")
+            button.setMinimumWidth(210)
+            button.clicked.connect(callback)
+            self.empty_project_buttons.append(button)
+            empty_layout.addWidget(button, 0, Qt.AlignmentFlag.AlignHCenter)
+        hint = QLabel("支持 Python、Java、JavaScript、TypeScript\n无需配置模型即可先浏览源码 · F1 查看新手指南")
+        hint.setWordWrap(True)
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setObjectName("mutedLabel")
+        empty_layout.addWidget(hint)
+        empty_layout.addStretch()
+        self.code_stack.addWidget(self.code_empty)
+        self.code_stack.addWidget(self.code_splitter)
+        layout.addWidget(self.code_stack, 1)
+        for widget in (self.vector_status_label, self.embed_button, self.location_label):
+            widget.hide()
         return panel
 
     def _build_chat_panel(self) -> QWidget:
@@ -662,7 +863,7 @@ class CodeLensWindow(QMainWindow):
         self.chat_panel.ask_requested.connect(self.ask_question)
         self.chat_panel.clear_requested.connect(self.clear_chat)
         self.chat_panel.evidence_activated.connect(self.on_evidence_activated)
-        self.chat_panel.reset_hint("欢迎使用。初次使用可点击顶部“新手指南”或按 F1。导入项目后，可以在这里提问代码结构和实现逻辑。")
+        self.chat_panel.reset_hint("", project_ready=False)
         return self.chat_panel
 
     def _apply_style(self) -> None:
@@ -804,6 +1005,7 @@ class CodeLensWindow(QMainWindow):
             "".join("1" if widget.isVisible() else "0" for widget in self.panel_widgets),
         )
         self.settings.setValue("layout/geometry", self.saveGeometry())
+        self.settings.setValue("layout/sizing_version", self.LAYOUT_SIZING_VERSION)
         self.settings.sync()
 
     def _restore_layout(self) -> None:
@@ -821,8 +1023,12 @@ class CodeLensWindow(QMainWindow):
             button.blockSignals(False)
             widget.setVisible(True)
         state = self.settings.value("layout/main_splitter")
-        if state is not None:
+        sizing_version = self.settings.value("layout/sizing_version", 0, type=int)
+        if state is not None and sizing_version == self.LAYOUT_SIZING_VERSION:
             self.main_splitter.restoreState(state)
+        else:
+            # 一次性修正旧空状态保存的失衡尺寸，后续继续保留用户拖动结果。
+            self.main_splitter.setSizes(list(self.DEFAULT_PANEL_SIZES))
         self.main_splitter.setOpaqueResize(True)
         restored_sizes = self.main_splitter.sizes()
         if len(restored_sizes) == 3 and restored_sizes[0] <= 0 and restored_sizes[2] <= 0:
@@ -869,15 +1075,6 @@ class CodeLensWindow(QMainWindow):
         if path:
             self._start_import("zip", Path(path))
 
-    def _project_menu(self):
-        from PySide6.QtWidgets import QMenu
-        menu = QMenu(self)
-        menu.addAction("打开项目目录", self.open_project)
-        menu.addAction("导入 ZIP 项目", self.import_zip)
-        menu.addAction("重新扫描当前版本", self.rescan_current_version)
-        menu.addAction("查看版本历史", self.show_version_history)
-        return menu
-
     def _start_import(self, source_type: str, path: Path) -> None:
         if not self.tasks.available:
             return
@@ -904,6 +1101,8 @@ class CodeLensWindow(QMainWindow):
         self._populate_version_selector(version.project_id, version.version_id)
         self._start_new_conversation()
         self.refresh_vector_status()
+        self.repository.record_project_opened(version.project_id, version.version_id,
+                                              datetime.now(timezone.utc).isoformat())
         status = f"导入完成：{version.file_count} 个文件，{version.chunk_count} 个代码块，跳过 {version.skipped_count} 个，失败 {version.failed_count} 个"
         self.statusBar().showMessage(status)
         # 失败文件不再弹窗打断流程，改为在进度面板上给出入口。
@@ -926,8 +1125,10 @@ class CodeLensWindow(QMainWindow):
         self._answer_busy = self.tasks.busy and self.tasks.kind == "answer"
         for action in self._task_actions:
             action.setEnabled(not busy)
-        for widget in (self.open_button, self.rescan_button, self.embed_button, self.version_selector):
-            widget.setEnabled(not busy)
+        for button in self.empty_project_buttons:
+            button.setEnabled(not busy)
+        self.embed_button.setEnabled(not busy)
+        self._update_version_controls()
         self.chat_panel.set_task_state(self.tasks.kind, self.tasks.state, busy)
         stopping = self.tasks.state in {"stopping", "exiting"}
         self.progress_panel.cancel_button.setEnabled(busy and not stopping)
@@ -975,13 +1176,41 @@ class CodeLensWindow(QMainWindow):
         """展示一个项目的所有版本，避免重新导入后旧版本不可访问。"""
         self.version_selector.blockSignals(True)
         self.version_selector.clear()
-        for version in self.repository.list_versions(project_id):
-            label = f"v{version['version_number']} · {version['imported_at'][:19].replace('T', ' ')}"
+        versions = list(self.repository.list_versions(project_id))
+        latest = max((version["version_number"] for version in versions), default=None)
+        for version in versions:
+            imported_at = str(version["imported_at"])
+            try:
+                imported = datetime.fromisoformat(imported_at.replace("Z", "+00:00")).astimezone()
+                date = imported.strftime("%Y-%m-%d")
+                full_time = imported.strftime("%Y-%m-%d %H:%M:%S %z")
+            except ValueError:
+                date, full_time = imported_at[:10], imported_at
+            label = f"v{version['version_number']} · {date}"
+            if version["version_number"] == latest:
+                label += " · 最新"
             self.version_selector.addItem(label, version["version_id"])
+            self.version_selector.setItemData(self.version_selector.count() - 1,
+                f"v{version['version_number']}\n完整导入时间：{full_time}", Qt.ItemDataRole.ToolTipRole)
         selected_index = self.version_selector.findData(selected_version_id)
         if selected_index >= 0:
             self.version_selector.setCurrentIndex(selected_index)
         self.version_selector.blockSignals(False)
+        self.version_count_label.setText(f"共 {len(versions)} 个版本")
+        self._update_version_tooltip()
+        self._update_version_controls()
+
+    def _update_version_tooltip(self, *_args) -> None:
+        self.version_selector.setToolTip(
+            self.version_selector.currentData(Qt.ItemDataRole.ToolTipRole) or "请先导入项目")
+
+    def _update_version_controls(self) -> None:
+        enabled = self.tasks.available and bool(self.current_version_id)
+        for widget in (self.version_selector, self.rescan_button, self.version_history_button):
+            widget.setEnabled(enabled)
+        self.close_project_action.setEnabled(enabled)
+        self.rescan_action.setEnabled(enabled)
+        self.history_action.setEnabled(self.tasks.available and bool(self.current_project_id))
 
     def on_version_selected(self, _index: int) -> None:
         if not self.tasks.available:
@@ -990,18 +1219,139 @@ class CodeLensWindow(QMainWindow):
         version_id = self.version_selector.currentData()
         if not version_id or version_id == self.current_version_id:
             return
-        version = self.repository.version_details(str(version_id))
-        if not version:
+        if not self._open_saved_version(str(version_id)):
+            self.version_selector.blockSignals(True)
+            self.version_selector.setCurrentIndex(self.version_selector.findData(self.current_version_id))
+            self.version_selector.blockSignals(False)
+
+    def close_current_project(self) -> None:
+        if not self.tasks.available or not self.current_version_id:
             return
+        try:
+            self.repository.clear_last_opened_version()
+        except Exception as exc:
+            QMessageBox.warning(self, "关闭项目失败", f"无法保存关闭状态：{exc}")
+            return
+        self.current_version_id = None
+        self.current_project_id = None
+        self.project_root = None
+        self.project_display_name = ""
+        self._failed_version_id = None
+        self._chunk_paged = False
+        self._chunk_version_id = None
+        self._chunk_page = 0
+        self._chunk_total = 0
+        self.file_filter.clear()
+        self.file_tree._expanded_before_filter = None
+        self.file_tree.clear()
+        self._sync_tree_toggle()
+        self.version_selector.blockSignals(True)
+        self.version_selector.clear()
+        self.version_selector.blockSignals(False)
+        self.version_count_label.setText("共 0 个版本")
+        self._update_version_tooltip()
+        self.code_view.clear()
+        self.file_title.setText("代码预览")
+        self.file_icon_label.hide()
+        self.location_label.setText("未选择文件")
+        self.highlighter.set_language("python")
+        self.chunk_table.setRowCount(0)
+        self.chunk_filter.clear()
+        self._clear_temporary_confidence()
+        self.chunk_count_label.setText("暂无代码块")
+        self.chunk_page_label.clear()
+        self.chunk_prev_button.setEnabled(False)
+        self.chunk_next_button.setEnabled(False)
+        self.header.set_project("")
+        self.project_stack.setCurrentWidget(self.project_empty)
+        self.code_stack.setCurrentWidget(self.code_empty)
+        for widget in (self.file_filter, self.tree_toggle_button, self.version_section,
+                       self.vector_status_label, self.embed_button, self.location_label):
+            widget.hide()
+        self._start_new_conversation()
+        self.refresh_vector_status()
+        self._update_version_controls()
+        self.progress_panel.hide()
+        self.progress_peek.hide()
+        self.statusBar().showMessage("已关闭当前项目。可从项目历史重新打开，原始文件和已保存数据均保留。")
+
+    def show_project_history(self) -> None:
+        if not self.tasks.available:
+            return
+        from ui.project_history import ProjectHistoryDialog
+        ProjectHistoryDialog(self.repository, self._open_saved_version, self,
+                             relocate_project=self._relocate_history_project).exec()
+
+    def _restore_last_project(self) -> None:
+        version = self.repository.last_opened_version()
+        if version is None:
+            if not self.repository.list_project_history():
+                self.statusBar().showMessage(self.repository.project_history_empty_message())
+            else:
+                self.statusBar().showMessage("未记录上次成功打开的版本，请从“项目 → 项目历史”选择项目，或重新导入。")
+            self.maybe_show_guide()
+            return
+        root = Path(version["workspace_path"])
+        availability = project_availability(version)
+        if availability["available"]:
+            if self._open_saved_version(version["version_id"]):
+                self.statusBar().showMessage(f"已恢复项目：{version['project_name']} · v{version['version_number']}")
+            self.maybe_show_guide()
+            return
+        self.statusBar().showMessage(availability["availability"] + f"：{root}")
+        from ui.project_history import ProjectHistoryDialog
+        ProjectHistoryDialog(
+            self.repository, self._open_saved_version, self,
+            relocate_project=self._relocate_history_project,
+            notice=(f"无法恢复上次打开的项目“{version['project_name']}” · v{version['version_number']}。\n"
+                    f"{availability['availability_detail']}\n也可以从历史列表选择其他可用项目。"),
+            selected_project_id=version["project_id"],
+        ).exec()
+
+    def _relocate_history_project(self, row: dict) -> bool:
+        if not self.tasks.available:
+            return False
+        source_type = row.get("source_type", "directory")
+        if source_type == "zip":
+            path, _ = QFileDialog.getOpenFileName(self, f"重新导入 ZIP：{row['name']}",
+                                                row.get("source_path", ""), "ZIP 文件 (*.zip)")
+        else:
+            path = QFileDialog.getExistingDirectory(self, f"重新定位项目：{row['name']}")
+        if not path:
+            return False
+        # 按实际源码重新导入，避免将旧版本证据或向量绑定到内容不同的目录。
+        availability = project_availability({"status": "ready", "source_type": "directory",
+                                             "workspace_path": path}) if source_type == "directory" else None
+        if availability and not availability["available"]:
+            QMessageBox.warning(self, "无法重新定位", availability["availability_detail"])
+            return False
+        self._start_import(source_type, Path(path))
+        return self.tasks.busy
+
+    def _open_saved_version(self, version_id: str) -> bool:
+        if not self.tasks.available:
+            return False
+        version = self.repository.version_details(str(version_id))
+        if not version or version["status"] != "ready":
+            QMessageBox.warning(self, "无法打开项目", "找不到可用的项目版本，请重新导入项目。")
+            return False
+        root = Path(version["workspace_path"])
+        availability = project_availability(version)
+        if not availability["available"]:
+            QMessageBox.warning(self, "无法打开项目", availability["availability_detail"])
+            return False
         self.current_version_id = str(version["version_id"])
         self.current_project_id = str(version["project_id"])
-        root = Path(version["workspace_path"])
         self.load_project(root, str(version["project_name"]))
         self.populate_chunks(self.current_version_id)
+        self._populate_version_selector(self.current_project_id, self.current_version_id)
         self.header.set_project(f"{version['project_name']} · v{version['version_number']}")
         self._start_new_conversation()
         self.refresh_vector_status()
+        self.repository.record_project_opened(self.current_project_id, self.current_version_id,
+                                              datetime.now(timezone.utc).isoformat())
         self.statusBar().showMessage(f"已切换到 v{version['version_number']}")
+        return True
 
     def rescan_current_version(self) -> None:
         if not self.tasks.available:
@@ -1505,15 +1855,24 @@ class CodeLensWindow(QMainWindow):
 
     def load_project(self, root: Path, display_name: str | None = None) -> None:
         self.project_root = root
+        self.project_stack.setCurrentWidget(self.file_tree)
+        self.code_stack.setCurrentWidget(self.code_splitter)
+        for widget in (self.file_filter, self.tree_toggle_button, self.version_section,
+                       self.vector_status_label, self.embed_button, self.location_label):
+            widget.show()
         self.project_display_name = display_name or root.name or str(root)
         self.header.set_project(self.project_display_name)
+        self.file_filter.clear()
+        self.file_tree._expanded_before_filter = None
         self.file_tree.clear()
         root_item = QTreeWidgetItem([self.project_display_name])
         root_item.setIcon(0, icon("folder", "#64748B", 16))
         root_item.setData(0, Qt.ItemDataRole.UserRole, str(root))
+        root_item.setToolTip(0, str(root.absolute()))
         self.file_tree.addTopLevelItem(root_item)
         self._add_children(root_item, root)
         root_item.setExpanded(True)
+        self._sync_tree_toggle()
         self.statusBar().showMessage(f"已加载项目：{root}")
 
     def _add_children(self, parent_item: QTreeWidgetItem, folder: Path) -> None:
@@ -1528,12 +1887,14 @@ class CodeLensWindow(QMainWindow):
                 child = QTreeWidgetItem([entry.name])
                 child.setIcon(0, icon("folder", "#64748B", 16))
                 child.setData(0, Qt.ItemDataRole.UserRole, str(entry))
+                child.setToolTip(0, str(entry.absolute()))
                 parent_item.addChild(child)
                 self._add_children(child, entry)
             elif entry.suffix.lower() in SUPPORTED_SUFFIXES:
                 child = QTreeWidgetItem([entry.name])
                 child.setIcon(0, file_icon(entry.name, 16))
                 child.setData(0, Qt.ItemDataRole.UserRole, str(entry))
+                child.setToolTip(0, str(entry.absolute()))
                 parent_item.addChild(child)
 
     def on_file_selected(self, item: QTreeWidgetItem, _column: int) -> None:
@@ -1685,7 +2046,8 @@ class CodeLensWindow(QMainWindow):
 
     def _start_new_conversation(self) -> None:
         self.current_conversation_id = None
-        self.chat_panel.reset_hint("对话已清空。提问后将基于检索到的代码块生成带引用的回答。")
+        self.chat_panel.reset_hint("对话已清空。提问后将基于检索到的代码块生成带引用的回答。",
+                                   project_ready=bool(self.current_version_id))
 
     def _ensure_conversation(self) -> None:
         if self.current_conversation_id or not self.current_project_id:
@@ -1697,7 +2059,8 @@ class CodeLensWindow(QMainWindow):
         if not self.tasks.available:
             return
         self.current_conversation_id = None
-        self.chat_panel.reset_hint("对话已清空。提问后将基于检索到的代码块生成带引用的回答。")
+        self.chat_panel.reset_hint("对话已清空。提问后将基于检索到的代码块生成带引用的回答。",
+                                   project_ready=bool(self.current_version_id))
 
 
 

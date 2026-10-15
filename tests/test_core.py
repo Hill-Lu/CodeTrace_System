@@ -63,6 +63,20 @@ class CoreWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不安全路径"):
             self.project_service().import_zip(archive)
 
+    def test_zip_reimport_rebuilds_missing_workspace_with_remaining_marker(self):
+        import shutil
+        archive = self.root / "demo.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr("demo/main.py", "def hello():\n    return 1\n")
+        service = self.project_service()
+        first = service.import_zip(archive)
+        marker = first.root.parent / ".extract_complete"
+        self.assertTrue(marker.exists())
+        shutil.rmtree(first.root)
+        second = service.import_zip(archive)
+        self.assertTrue((second.root / "main.py").is_file())
+        self.assertEqual(second.version_id, first.version_id)
+
     def test_chat_evidence_and_persistence(self) -> None:
         row = {
             "chunk_id": "chunk-1", "relative_path": "main.py", "start_line": 1,

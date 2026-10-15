@@ -5,8 +5,15 @@ __pycache__/
 .vscode/
 *.log
 .env
+.env.*
+!.env.example
+.manual-test/
+.pytest_cache/
+.ruff_cache/
 *.sqlite3
 *.sqlite3-*
+*.sqlite
+*.db
 .venv313/
 .build-venv/
 build/

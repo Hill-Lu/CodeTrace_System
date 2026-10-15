@@ -45,6 +45,7 @@ QStatusBar::item { border: none; }
 /* ---------- 三栏卡片 ---------- */
 #panel, #chatPanel { background: @surface; border: 1px solid @border; border-radius: 8px; }
 #sectionTitle { font-size: 13px; font-weight: 600; color: @text; }
+#emptyStateTitle { font-size: 22px; font-weight: 600; color: @text; }
 #sectionHeading, #sectionHeading QLabel, #sectionIcon { background: transparent; }
 QFrame#panelDivider { background: @border; border: none; }
 
@@ -86,6 +87,17 @@ QTableWidget::item:selected { background: @selection; color: @text_selected; }
 QHeaderView::section { background: @raised; color: @muted; border: none; border-right: 1px solid @border; border-bottom: 1px solid @border; padding: 7px 8px; font-weight: 600; }
 QLineEdit { background: @surface; border: 1px solid @border; border-radius: 8px; padding: 6px 9px; }
 QLineEdit:focus { border-color: @accent; }
+QComboBox#versionSelector { background: @editor; color: @text; border: 1px solid @border; border-radius: 10px; padding: 7px 28px 7px 10px; min-height: 18px; }
+QComboBox#versionSelector:hover, QComboBox#versionSelector:focus { border-color: @accent; }
+QComboBox#versionSelector:disabled { background: @raised; color: @muted; border-color: @border; }
+QComboBox#versionSelector::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 24px; border: none; border-top-right-radius: 10px; border-bottom-right-radius: 10px; }
+QComboBox#versionSelector QAbstractItemView { background: @surface; color: @text; border: 1px solid @border; padding: 4px; selection-background-color: @selection; selection-color: @text_selected; outline: none; }
+QComboBox#analysisModeSelector { background: @surface; color: @text; border: 1px solid @border; border-radius: 10px; padding: 7px 26px 7px 10px; min-height: 18px; }
+QComboBox#analysisModeSelector:hover, QComboBox#analysisModeSelector:focus { border-color: @accent; }
+QComboBox#analysisModeSelector:disabled { background: @raised; color: @muted; border-color: @border; }
+QComboBox#analysisModeSelector::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 22px; border: none; border-top-right-radius: 10px; border-bottom-right-radius: 10px; }
+QComboBox#analysisModeSelector QAbstractItemView { background: @surface; color: @text; border: 1px solid @border; padding: 4px; selection-background-color: @selection; selection-color: @text_selected; outline: none; }
+QComboBox#analysisModeSelector::down-arrow, QComboBox#versionSelector::down-arrow { image: none; width: 0px; height: 0px; }
 
 /* ---------- 问答区 ---------- */
 #chatScroll { background: @raised; border: none; border-radius: 10px; }
