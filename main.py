@@ -405,6 +405,7 @@ class CodeLensWindow(QMainWindow):
         self.tasks.result.connect(self._task_result)
         self.tasks.shutdown_ready.connect(self.close)
         self.chat_panel.stop_requested.connect(self.cancel_current_task)
+        self.chat_panel.conversation_activated.connect(self._on_conversation_activated)
         self.statusBar().showMessage("请选择一个项目目录开始")
         QTimer.singleShot(0, self._restore_last_project)
         QTimer.singleShot(0, lambda: self.updates.check(manual=False))
@@ -1099,7 +1100,8 @@ class CodeLensWindow(QMainWindow):
         self.populate_chunks(version.version_id)
         self.header.set_project(f"{version.project_name} · v{version.version_number}")
         self._populate_version_selector(version.project_id, version.version_id)
-        self._start_new_conversation()
+        # 重新打开内容未变的项目会复用原版本，此时应恢复该版本的历史问答。
+        self._restore_conversation()
         self.refresh_vector_status()
         self.repository.record_project_opened(version.project_id, version.version_id,
                                               datetime.now(timezone.utc).isoformat())
@@ -1346,7 +1348,7 @@ class CodeLensWindow(QMainWindow):
         self.populate_chunks(self.current_version_id)
         self._populate_version_selector(self.current_project_id, self.current_version_id)
         self.header.set_project(f"{version['project_name']} · v{version['version_number']}")
-        self._start_new_conversation()
+        self._restore_conversation()
         self.refresh_vector_status()
         self.repository.record_project_opened(self.current_project_id, self.current_version_id,
                                               datetime.now(timezone.utc).isoformat())
@@ -1806,6 +1808,10 @@ class CodeLensWindow(QMainWindow):
 
     def on_evidence_activated(self, payload: dict) -> None:
         """点击问答区的证据卡片后，打开对应源码并高亮证据行区间。"""
+        unavailable = payload.get("unavailable_reason")
+        if unavailable:
+            QMessageBox.information(self, "无法定位源码", unavailable)
+            return
         absolute_path = payload.get("absolute_path")
         if not absolute_path:
             QMessageBox.information(self, "无法定位源码", "该证据没有关联到本地文件路径。")
@@ -1980,13 +1986,15 @@ class CodeLensWindow(QMainWindow):
             self.repository.save_completed_answer(
                 conversation_id, self.current_project_id, payload["question"], payload["answer"],
                 payload["evidence"], reliability["score"] if reliability else None,
-                level, reason, now, payload,
+                level, reason, now, payload, version_id=self.current_version_id,
             )
         except Exception as exc:
             self.chat_panel.fail_stream(f"回答已生成，但保存失败（{type(exc).__name__}），请重新提问")
             self.statusBar().showMessage("回答保存失败，未写入问答记录")
             return
         self.current_conversation_id = conversation_id
+        # 新会话或追加问答都会改变会话列表的活跃时间与摘要。
+        self._refresh_conversation_menu()
         self._show_search_results(
             payload["rows"], payload["scores"], payload.get("confidence_scores", payload["scores"]),
             payload.get("score_mode", "vector_fallback"),
@@ -2044,23 +2052,71 @@ class CodeLensWindow(QMainWindow):
         self.chat_panel.scroll_to_bottom()
         self.statusBar().showMessage("回答未完成，未保存；可重新提问")
 
+    def _conversation_entries(self) -> tuple[list[dict], list[dict]]:
+        """返回当前项目当前版本的会话，以及没有版本归属的旧会话。"""
+        if not self.current_version_id:
+            return [], []
+        return (self.repository.list_conversations(self.current_project_id, self.current_version_id),
+                self.repository.list_unlinked_conversations(self.current_project_id))
+
+    def _refresh_conversation_menu(self) -> None:
+        conversations, unlinked = self._conversation_entries()
+        self.chat_panel.set_conversations(conversations, self.current_conversation_id, unlinked)
+
+    def _restore_conversation(self) -> None:
+        """打开项目或切换版本后，恢复该版本最近使用的一次会话。"""
+        self.current_conversation_id = None
+        if not self.current_version_id:
+            self.chat_panel.set_conversations([], None, [])
+            self.chat_panel.reset_hint("", project_ready=False)
+            return
+        conversations, unlinked = self._conversation_entries()
+        self.chat_panel.set_conversations(conversations, None, unlinked)
+        if not conversations:
+            self.chat_panel.reset_hint(
+                "这个版本还没有历史问答。提问后会保存到当前项目当前版本，下次打开自动恢复。",
+                project_ready=True)
+            return
+        self._load_conversation(str(conversations[0]["conversation_id"]))
+
+    def _load_conversation(self, conversation_id: str, *, unlinked: bool = False) -> bool:
+        """把一段历史会话回放到问答区，并决定后续提问写入哪段会话。"""
+        transcript = self.repository.conversation_transcript(conversation_id)
+        if not transcript:
+            return False
+        self.chat_panel.replay(transcript, unlinked=unlinked)
+        # 未关联版本的旧会话只能查看：继续提问写入当前版本的新会话，避免跨版本串写。
+        self.current_conversation_id = None if unlinked else conversation_id
+        self._refresh_conversation_menu()
+        started = str(transcript[0].get("created_at") or "")[:16].replace("T", " ")
+        self.statusBar().showMessage(f"已恢复历史问答：{started} · 共 {len(transcript)} 条消息")
+        return True
+
+    def _on_conversation_activated(self, conversation_id: str, unlinked: bool) -> None:
+        if not self.tasks.available:
+            return
+        if not self._load_conversation(str(conversation_id), unlinked=bool(unlinked)):
+            QMessageBox.information(self, "历史问答为空", "这条会话没有可显示的消息，可能已被清理。")
+            self._refresh_conversation_menu()
+
     def _start_new_conversation(self) -> None:
+        """开始一段新会话；已经保存的会话保留在历史入口里。"""
         self.current_conversation_id = None
         self.chat_panel.reset_hint("对话已清空。提问后将基于检索到的代码块生成带引用的回答。",
                                    project_ready=bool(self.current_version_id))
+        self._refresh_conversation_menu()
 
     def _ensure_conversation(self) -> None:
         if self.current_conversation_id or not self.current_project_id:
             return
         self.current_conversation_id = str(uuid4())
-        self.repository.create_conversation(self.current_conversation_id, self.current_project_id, datetime.now(timezone.utc).isoformat())
+        self.repository.create_conversation(self.current_conversation_id, self.current_project_id,
+                                            datetime.now(timezone.utc).isoformat(), self.current_version_id)
 
     def clear_chat(self) -> None:
         if not self.tasks.available:
             return
-        self.current_conversation_id = None
-        self.chat_panel.reset_hint("对话已清空。提问后将基于检索到的代码块生成带引用的回答。",
-                                   project_ready=bool(self.current_version_id))
+        self._start_new_conversation()
 
 
 

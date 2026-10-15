@@ -40,7 +40,9 @@ CREATE TABLE IF NOT EXISTS code_chunks (
  parse_mode TEXT NOT NULL CHECK(parse_mode IN ('结构化分块','固定行分块')), created_at TEXT NOT NULL,
  UNIQUE(file_id, chunk_index), FOREIGN KEY(file_id) REFERENCES files(file_id) ON DELETE CASCADE
 );
-CREATE TABLE IF NOT EXISTS conversations (conversation_id TEXT PRIMARY KEY, project_id TEXT, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS conversations (
+ conversation_id TEXT PRIMARY KEY, project_id TEXT, version_id TEXT, created_at TEXT NOT NULL, updated_at TEXT
+);
 CREATE TABLE IF NOT EXISTS messages (message_id TEXT PRIMARY KEY, conversation_id TEXT, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evidences (evidence_id TEXT PRIMARY KEY, message_id TEXT, chunk_id TEXT NOT NULL, label TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evidence_scores (score_id TEXT PRIMARY KEY, message_id TEXT, score REAL, level TEXT, reason TEXT);
@@ -122,6 +124,7 @@ class Repository:
             conn.executescript(SCHEMA)
             self._migrate_chunk_modes(conn)
             conn.execute("INSERT OR IGNORE INTO project_history(project_id) SELECT project_id FROM projects")
+            self._migrate_conversation_versions(conn)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(vector_indexes)")}
             if "text_version" not in columns:
                 conn.execute("ALTER TABLE vector_indexes ADD COLUMN text_version INTEGER NOT NULL DEFAULT 0")
@@ -173,6 +176,31 @@ class Repository:
             """)
         finally:
             conn.execute("PRAGMA foreign_keys = ON")
+
+    @staticmethod
+    def _migrate_conversation_versions(conn: sqlite3.Connection) -> None:
+        """给会话补上版本维度，只在不破坏旧数据的前提下原地加列并回填。
+
+        旧版本没有记录会话所属版本。回填只在该会话的全部回答都指向同一个版本时
+        进行；跨版本或没有评估记录的旧会话保持未关联，既不删除也不猜测归属。
+        """
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
+        if "version_id" in columns:
+            return
+        conn.execute("ALTER TABLE conversations ADD COLUMN version_id TEXT")
+        if "updated_at" not in columns:
+            conn.execute("ALTER TABLE conversations ADD COLUMN updated_at TEXT")
+        conn.execute("UPDATE conversations SET updated_at=created_at WHERE updated_at IS NULL")
+        rows = conn.execute(
+            "SELECT c.conversation_id, COUNT(DISTINCT a.version_id) AS version_count, "
+            "MIN(a.version_id) AS version_id FROM conversations c "
+            "JOIN messages m ON m.conversation_id=c.conversation_id "
+            "JOIN answer_assessments a ON a.message_id=m.message_id "
+            "WHERE a.version_id IS NOT NULL GROUP BY c.conversation_id"
+        ).fetchall()
+        updates = [(row["version_id"], row["conversation_id"]) for row in rows if row["version_count"] == 1]
+        if updates:
+            conn.executemany("UPDATE conversations SET version_id=? WHERE conversation_id=?", updates)
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -576,11 +604,13 @@ class Repository:
             failed = int(conn.execute("SELECT COUNT(*) AS n FROM files WHERE version_id=? AND parse_status='failed'", (version_id,)).fetchone()["n"])
         return files, chunks, failed
 
-    def create_conversation(self, conversation_id: str, project_id: str, created_at: str) -> None:
+    def create_conversation(self, conversation_id: str, project_id: str, created_at: str,
+                            version_id: str | None = None) -> None:
         with self.connection() as conn:
             conn.execute(
-                "INSERT INTO conversations (conversation_id, project_id, created_at) VALUES (?, ?, ?)",
-                (conversation_id, project_id, created_at),
+                "INSERT INTO conversations (conversation_id, project_id, version_id, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (conversation_id, project_id, version_id, created_at, created_at),
             )
 
     def save_message(self, message_id: str, conversation_id: str, role: str, content: str, created_at: str) -> None:
@@ -611,17 +641,25 @@ class Repository:
     def save_completed_answer(self, conversation_id: str, project_id: str, question: str,
                               answer: str, evidence: list[dict], score: float | None,
                               level: str, reason: str, created_at: str,
-                              assessment: dict | None = None) -> str:
+                              assessment: dict | None = None, version_id: str | None = None) -> str:
         """完整回答、问题和证据原子保存，任何一项失败都回滚。"""
         from uuid import uuid4
         import json
         if not answer.strip():
             raise ValueError("不能保存空回答")
+        # 会话必须绑定到回答所依据的版本；调用方未显式给出时沿用评估记录中的版本。
+        version_id = version_id or (assessment or {}).get("version_id")
         answer_id = str(uuid4())
         with self.connection() as conn:
-            conn.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?, ?)",
-                         (conversation_id, project_id, created_at))
-            conn.executemany("INSERT INTO messages VALUES (?, ?, ?, ?, ?)", [
+            # 已存在的会话只刷新活跃时间，不改写它已有的项目和版本归属。
+            conn.execute(
+                "INSERT INTO conversations (conversation_id, project_id, version_id, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(conversation_id) DO UPDATE SET updated_at=excluded.updated_at",
+                (conversation_id, project_id, version_id, created_at, created_at))
+            conn.executemany(
+                "INSERT INTO messages (message_id, conversation_id, role, content, created_at) "
+                "VALUES (?, ?, ?, ?, ?)", [
                 (str(uuid4()), conversation_id, "user", question, created_at),
                 (answer_id, conversation_id, "assistant", answer, created_at),
             ])
@@ -657,6 +695,90 @@ class Repository:
                      json.dumps(analyses[item["chunk_id"]], ensure_ascii=False))
                     for item in evidence if item["chunk_id"] in analyses])
         return answer_id
+
+    # 会话列表的统一投影：包含活跃时间、消息数和首条提问摘要，供历史入口展示。
+    CONVERSATION_SUMMARY = (
+        "SELECT c.conversation_id, c.project_id, c.version_id, c.created_at, "
+        "COALESCE(c.updated_at, c.created_at) AS updated_at, "
+        "(SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.conversation_id) AS message_count, "
+        "(SELECT m.content FROM messages m WHERE m.conversation_id=c.conversation_id AND m.role='user' "
+        "ORDER BY m.created_at, m.rowid LIMIT 1) AS preview "
+        "FROM conversations c "
+    )
+
+    def list_conversations(self, project_id: str, version_id: str) -> list[dict]:
+        """列出某个项目指定版本下的会话，最近使用的排在最前。"""
+        with self.connection() as conn:
+            rows = conn.execute(
+                self.CONVERSATION_SUMMARY + "WHERE c.project_id=? AND c.version_id=? "
+                "ORDER BY updated_at DESC, c.rowid DESC",
+                (project_id, version_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_unlinked_conversations(self, project_id: str) -> list[dict]:
+        """列出没有版本归属的旧会话：无法确定版本，只作为历史参考，不参与版本隔离。"""
+        with self.connection() as conn:
+            rows = conn.execute(
+                self.CONVERSATION_SUMMARY + "WHERE c.project_id=? AND c.version_id IS NULL "
+                "ORDER BY updated_at DESC, c.rowid DESC",
+                (project_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def latest_conversation(self, project_id: str, version_id: str) -> dict | None:
+        conversations = self.list_conversations(project_id, version_id)
+        return conversations[0] if conversations else None
+
+    def conversation_transcript(self, conversation_id: str) -> list[dict]:
+        """按保存顺序返回会话消息，AI 消息附带引用证据与可靠度。
+
+        同一轮问答的问题和回答共用时间戳，用 rowid 兜底保证提问在前、回答在后。
+        证据按 chunk_id 关联回原代码块；版本被删除后关联失效，此处保留记录并标记
+        为不可定位，由界面给出提示，而不是丢弃这条历史引用。
+        """
+        with self.connection() as conn:
+            messages = conn.execute(
+                "SELECT message_id, role, content, created_at FROM messages WHERE conversation_id=? "
+                "ORDER BY created_at, rowid",
+                (conversation_id,),
+            ).fetchall()
+            evidences = conn.execute(
+                "SELECT e.message_id, e.chunk_id, e.label, c.start_line, c.end_line, c.symbol_name, "
+                "f.relative_path, f.absolute_path FROM evidences e "
+                "LEFT JOIN code_chunks c ON c.chunk_id=e.chunk_id "
+                "LEFT JOIN files f ON f.file_id=c.file_id "
+                "WHERE e.message_id IN (SELECT message_id FROM messages WHERE conversation_id=?) "
+                "ORDER BY e.rowid",
+                (conversation_id,),
+            ).fetchall()
+            scores = {row["message_id"]: row for row in conn.execute(
+                "SELECT message_id, score, level, reason FROM evidence_scores "
+                "WHERE message_id IN (SELECT message_id FROM messages WHERE conversation_id=?)",
+                (conversation_id,),
+            ).fetchall()}
+            # 评估角色与支持度单独存放，回放时一并还原，历史证据分类与实时回答一致。
+            assessments = {(row["message_id"], row["chunk_id"]): row for row in conn.execute(
+                "SELECT message_id, chunk_id, role, support_score FROM evidence_assessments "
+                "WHERE message_id IN (SELECT message_id FROM messages WHERE conversation_id=?)",
+                (conversation_id,),
+            ).fetchall()}
+        grouped: dict[str, list[dict]] = {}
+        for row in evidences:
+            assessment = assessments.get((row["message_id"], row["chunk_id"]))
+            grouped.setdefault(row["message_id"], []).append({
+                "chunk_id": row["chunk_id"], "label": row["label"],
+                "path": row["relative_path"] or "", "absolute_path": row["absolute_path"] or "",
+                "symbol": row["symbol_name"] or "", "start_line": row["start_line"],
+                "end_line": row["end_line"], "available": row["relative_path"] is not None,
+                "role": assessment["role"] if assessment else None,
+                "support_score": assessment["support_score"] if assessment else None,
+            })
+        return [
+            {**dict(message), "evidences": grouped.get(message["message_id"], []),
+             "score": dict(scores[message["message_id"]]) if message["message_id"] in scores else None}
+            for message in messages
+        ]
 
     def get_answer_assessment(self, message_id: str):
         with self.connection() as conn:
