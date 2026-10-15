@@ -185,6 +185,19 @@ class AssistantBubble(QFrame):
         note.setWordWrap(True)
         self._layout.addWidget(note)
 
+    def set_reliability(self, level: str, reason: str, score: float | None) -> None:
+        """历史回放时展示保存下来的回答可靠度，措辞与实时回答保持一致。"""
+        text = f"回答可靠度：{level}"
+        if score is not None:
+            text += f" · 评分 {float(score):.2f}"
+        badge = QLabel(text)
+        badge.setWordWrap(True)
+        badge.setObjectName("confidenceBadge")
+        set_tone(badge, {"高": "success", "中": "warning", "低": "error"}.get(level, "muted"))
+        if reason:
+            badge.setToolTip(reason)
+        self._layout.addWidget(badge)
+
     def set_notice(self, text: str, tone: str = "info") -> None:
         self.body.hide()
         self._notice_label = SystemNote(text, tone)
@@ -330,7 +343,8 @@ class EvidenceCard(QFrame):
 
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        tooltip = f"点击定位到 {path}:{start_line}-{end_line}"
+        unavailable = item.get("unavailable_reason", "")
+        tooltip = unavailable or f"点击定位到 {path}:{start_line}-{end_line}"
         reason = item.get("reason", "")
         if reason:
             tooltip += f"\n证据支持依据：{reason}"
@@ -353,7 +367,9 @@ class EvidenceCard(QFrame):
         symbol.setWordWrap(True)
         symbol.setMinimumWidth(0)
         head.addWidget(symbol, 1)
-        if ai_score is not None:
+        if item.get("historical"):
+            score_label = QLabel("历史引用 · 点击定位源码")
+        elif ai_score is not None:
             score_label = QLabel(f"可信度 {score:.2f} · AI {float(ai_score):.2f} · 向量 {float(vector_score or 0):.2f}")
         elif item.get("evidence_role") in {"direct", "supporting", "context", "irrelevant"}:
             roles = {"direct": "直接证据", "supporting": "辅助证据", "context": "上下文", "irrelevant": "低相关"}
@@ -367,7 +383,7 @@ class EvidenceCard(QFrame):
         head.addWidget(score_label)
         layout.addLayout(head)
 
-        location = QLabel(f"{path}:{start_line}-{end_line}")
+        location = QLabel(path if unavailable else f"{path}:{start_line}-{end_line}")
         location.setObjectName("evidencePath")
         location.setWordWrap(True)
         layout.addWidget(location)
@@ -423,6 +439,7 @@ class ChatPanel(QWidget):
     stop_requested = Signal()
     evidence_activated = Signal(dict)
     example_requested = Signal(str)
+    conversation_activated = Signal(str, bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -464,6 +481,15 @@ class ChatPanel(QWidget):
         hint.setObjectName("mutedLabel")
         header.addWidget(hint)
         header.addStretch()
+        # 会话入口放在标题行，切换项目或版本后由 set_conversations 刷新。
+        self.history_button = QPushButton("历史会话")
+        self.history_button.setObjectName("ghostButton")
+        self.history_button.setIcon(icon("history", "#46566E", 15))
+        self.history_button.setToolTip("查看当前项目当前版本保存的历史问答")
+        self.history_button.setMenu(QMenu(self.history_button))
+        self.history_button.setEnabled(False)
+        self._history_available = False
+        header.addWidget(self.history_button)
         self.clear_button = QPushButton("清空对话")
         self.clear_button.setObjectName("ghostButton")
         self.clear_button.setIcon(icon("trash", "#46566E", 15))
@@ -673,6 +699,8 @@ class ChatPanel(QWidget):
         self.ask_button.setEnabled(not busy)
         self.search_button.setEnabled(not busy)
         self.clear_button.setEnabled(not busy)
+        # 任务期间禁止切换会话，避免打乱正在生成的回答；没有历史时保持禁用。
+        self.history_button.setEnabled(not busy and self._history_available)
         self.input.setReadOnly(busy)
         self.ask_button.setText(BUSY_BUTTON_TEXT if busy else ASK_BUTTON_TEXT)
         if busy:
@@ -774,6 +802,85 @@ class ChatPanel(QWidget):
         self._welcome.example_requested.connect(self._set_example_question)
         self._add_row(self._welcome, None)
 
+    @staticmethod
+    def _conversation_label(entry: dict, current: bool) -> str:
+        stamp = str(entry.get("updated_at") or entry.get("created_at") or "")[:16].replace("T", " ")
+        preview = " ".join(str(entry.get("preview") or "（没有提问记录）").split())
+        if len(preview) > 26:
+            preview = preview[:26] + "…"
+        marker = "● " if current else ""
+        return f"{marker}{stamp} · {int(entry.get('message_count') or 0)} 条 · {preview}"
+
+    def set_conversations(self, conversations: list[dict], current_id: str | None,
+                          unlinked: list[dict] | None = None) -> None:
+        """刷新历史会话入口；条目由数据层提供，问答区不直接访问数据库。"""
+        menu = self.history_button.menu()
+        menu.clear()
+        for entry in conversations:
+            conversation_id = str(entry.get("conversation_id"))
+            menu.addAction(
+                self._conversation_label(entry, conversation_id == current_id),
+                lambda _checked=False, value=conversation_id: self.conversation_activated.emit(value, False))
+        if not conversations:
+            empty = menu.addAction("当前版本还没有历史问答")
+            empty.setEnabled(False)
+        if unlinked:
+            menu.addSeparator()
+            heading = menu.addAction("未关联版本的旧记录（仅供查看）")
+            heading.setEnabled(False)
+            for entry in unlinked:
+                conversation_id = str(entry.get("conversation_id"))
+                menu.addAction(
+                    self._conversation_label(entry, False),
+                    lambda _checked=False, value=conversation_id: self.conversation_activated.emit(value, True))
+        self._history_available = bool(conversations or unlinked)
+        self.history_button.setEnabled(self._history_available)
+
+    @staticmethod
+    def _history_evidence_items(evidences: list[dict]) -> list[dict]:
+        """把数据层的历史引用整理成证据卡片数据；关联失效时保留卡片并说明原因。"""
+        items = []
+        for number, entry in enumerate(evidences, 1):
+            available = bool(entry.get("available"))
+            score = float(entry.get("support_score") or 0.0)
+            item = {
+                "number": number,
+                "chunk_id": entry.get("chunk_id", ""),
+                "path": entry.get("path") or "原代码块已不存在",
+                "absolute_path": entry.get("absolute_path", "") if available else "",
+                "symbol": entry.get("symbol") or "源码",
+                "start_line": entry.get("start_line") or 0,
+                "end_line": entry.get("end_line") or 0,
+                "score": score,
+                "final_score": score,
+                "evidence_role": entry.get("role"),
+                "unavailable_reason": "" if available else
+                "该引用所属的代码块已经不存在（对应版本可能已删除），无法定位源码。",
+            }
+            if not entry.get("role"):
+                # 没有评估记录（向量兜底回答）时不显示无意义的 0 分支持度。
+                item["historical"] = True
+            items.append(item)
+        return items
+
+    def replay(self, messages: list[dict], *, unlinked: bool = False) -> None:
+        """回放历史消息；先清空当前内容，避免上一项目的回答残留。"""
+        self._clear_feed()
+        self._follow_latest = False
+        if unlinked:
+            self.add_assistant_notice(
+                "这是没有记录版本的旧问答，仅供查看。继续提问会写入当前版本的新会话，不会改动这段记录。",
+                "muted")
+        for message in messages:
+            if message.get("role") == "user":
+                self.add_user(str(message.get("content") or ""))
+                continue
+            self.add_assistant(str(message.get("content") or ""), reliability=message.get("score"))
+            items = self._history_evidence_items(message.get("evidences") or [])
+            if items:
+                self.add_evidence(items)
+        self.scroll_to_bottom()
+
     def _set_example_question(self, text: str) -> None:
         self.input.setPlainText(text)
         self.input.setFocus()
@@ -800,12 +907,16 @@ class ChatPanel(QWidget):
         reason: str = "",
         average_score: float | None = None,
         analysis_note: str = "",
+        reliability: dict[str, Any] | None = None,
     ) -> None:
         bubble = AssistantBubble(markdown)
         if level:
             bubble.set_level(level, reason, average_score)
         if analysis_note:
             bubble.set_analysis_note(analysis_note)
+        if reliability and reliability.get("level"):
+            bubble.set_reliability(str(reliability["level"]), str(reliability.get("reason") or ""),
+                                   reliability.get("score"))
         self._add_row(bubble, False)
 
     def add_evidence(self, items: list[dict[str, Any]], title: str = "引用证据（点击定位源码）") -> None:

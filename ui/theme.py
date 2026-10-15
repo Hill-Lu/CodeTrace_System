@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QWidget
 
 ACCENT = "#2563EB"
 
@@ -305,4 +306,7 @@ def apply_application_theme(app, theme):
             widget.setPixmap(icon(widget.property("themeIcon"), colors["accent"], 15).pixmap(15, 15))
         if callable(getattr(widget, "refresh_theme", None)):
             widget.refresh_theme()
-        widget.update()
+        # PySide6 6.7/6.8 把 QHeaderView、QTableWidget 等子类的 update() 解析成
+        # QAbstractItemView.update(QModelIndex)，直接调用会抛 TypeError，导致
+        # 主窗口在应用主题时启动失败。显式调用基类方法可避开该重载歧义。
+        QWidget.update(widget)
