@@ -5,7 +5,7 @@ import struct
 from app.models import EMBEDDING_TEXT_VERSION, EmbeddingResult
 from app.embedding_service import embedding_cache_key, embedding_input_hash, pack_vector, unpack_vector
 
-from .chat_service import build_evidence_context
+from .chat_service import build_evidence_context, shrink_conversation_context
 from .assessment_service import EvidenceAssessmentService, is_context_overflow
 from .evidence_service import calculate_reliability, fallback_query_plan, make_excerpt, serializable_plan
 from .retrieval_service import RetrievalService
@@ -96,25 +96,29 @@ async def search(embedding, vectors, repository, version_id, question, config, t
 
 
 async def answer(embedding, vectors, repository, chat, version_id, question, embedding_config,
-                 chat_config, token, emit, mode="standard"):
+                 chat_config, token, emit, mode="standard", conversation_context=""):
+    if hasattr(chat, "reset_request_metrics"):
+        chat.reset_request_metrics()
+    contextual_question = (f"{conversation_context}\n\n本轮追问：{question}"
+                           if conversation_context else question)
     assessor = EvidenceAssessmentService(chat, repository if hasattr(repository, "get_runtime_profile") else None,
                                          version_id=version_id, source="answer")
     emit("stage", "分析问题")
     try:
-        plan = await assessor.plan(question, chat_config)
+        plan = await assessor.plan(contextual_question, chat_config)
     except Exception as exc:
         logger.warning("question planning unavailable: %s", type(exc).__name__)
-        plan = fallback_query_plan(question)
+        plan = fallback_query_plan(contextual_question)
     token.check()
     emit("stage", "检索代码")
     result = await RetrievalService(repository, vectors, embedding).retrieve(
-        version_id, question, mode, embedding_config, plan, token)
+        version_id, contextual_question, mode, embedding_config, plan, token)
     rows, scores = result["rows"], result["scores"]
     analyses, assessment_stats, ai_available = {}, {}, False
     fallback_reason = ""
     try:
         analyses, assessment_stats = await assessor.assess_batches(
-            question, plan, rows, chat_config, token, emit) if rows else ({}, {})
+            contextual_question, plan, rows, chat_config, token, emit) if rows else ({}, {})
         if rows and not analyses:
             raise ValueError("AI 未返回有效证据评估")
         ai_available = bool(analyses)
@@ -157,9 +161,13 @@ async def answer(embedding, vectors, repository, chat, version_id, question, emb
                          "completeness", "structural_consistency")}})
     emit("stage", "生成回答")
     parts = []
+    active_history = conversation_context
     async def stream_context(value):
-        async with aclosing(chat.astream_answer(question, value, chat_config["api_key"],
-                                               chat_config["base_url"], chat_config["model"])) as stream:
+        arguments = (question, value, chat_config["api_key"],
+                     chat_config["base_url"], chat_config["model"])
+        stream_call = (chat.astream_answer(*arguments, active_history)
+                       if active_history else chat.astream_answer(*arguments))
+        async with aclosing(stream_call) as stream:
             async for text in stream:
                 token.check()
                 parts.append(text)
@@ -178,7 +186,13 @@ async def answer(embedding, vectors, repository, chat, version_id, question, emb
             shortened.append(value)
         context, evidence = build_evidence_context(shortened, scores,
                                                     limit=len(selected), analyses=analyses if ai_available else None)
-        await stream_context(context)
+        try:
+            await stream_context(context)
+        except Exception as retry_exc:
+            if parts or not active_history or not is_context_overflow(retry_exc):
+                raise
+            active_history = shrink_conversation_context(active_history)
+            await stream_context(context)
     token.check()
     answer_text = "".join(parts)
     reliability = None
@@ -186,7 +200,7 @@ async def answer(embedding, vectors, repository, chat, version_id, question, emb
     if ai_available and evidence:
         emit("stage", "核验覆盖度")
         try:
-            verification = await assessor.verify_answer(question, answer_text, plan, evidence, chat_config)
+            verification = await assessor.verify_answer(contextual_question, answer_text, plan, evidence, chat_config)
             reliability = calculate_reliability(plan,
                 [analyses[item["chunk_id"]] for item in evidence if item["chunk_id"] in analyses], verification)
             score_mode = "full"
@@ -194,6 +208,7 @@ async def answer(embedding, vectors, repository, chat, version_id, question, emb
             logger.warning("answer verification unavailable: %s", type(exc).__name__)
     average = (sum(item.get("final_score", item["score"]) for item in evidence) / len(evidence)
                if evidence else None)
+    chat_metrics = chat.request_metrics() if hasattr(chat, "request_metrics") else None
     return {"question": question, "answer": answer_text, "rows": rows, "scores": scores,
             "confidence_scores": {key: value["evidence_score"] for key, value in analyses.items()}
                                  if ai_available else scores,
@@ -204,7 +219,7 @@ async def answer(embedding, vectors, repository, chat, version_id, question, emb
             "score_mode": score_mode, "query_plan": serializable_plan(plan),
             "retrieval_stats": {**result["stats"], "final_evidence": len(evidence)},
             "assessment_stats": assessment_stats, "reliability": reliability,
-            "version_id": version_id, "mode": mode}
+            "version_id": version_id, "mode": mode, "chat_metrics": chat_metrics}
 
 
 def _select_evidence(rows, analyses, scores, plan, mode, ai_available):

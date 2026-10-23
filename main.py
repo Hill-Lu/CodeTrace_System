@@ -46,7 +46,8 @@ from app.model_settings import ModelSettings, migrate_model_settings
 from app.project_service import ProjectService
 from app.project_availability import project_availability
 from app.embedding_service import EmbeddingService
-from app.chat_service import ChatService, build_evidence_context, evidence_level
+from app.chat_service import (ChatService, build_conversation_context,
+                              build_evidence_context, evidence_level)
 from app.vector_service import VectorService
 from ui.chat_panel import ChatPanel
 from ui.combo_box import RoundedComboBox
@@ -1954,11 +1955,24 @@ class CodeLensWindow(QMainWindow):
             return
         embedding_config, chat_config = self._embedding_config(), self._chat_config()
         version_id = self.current_version_id
+        history_context = ""
+        enabled = str(self.model_settings.value("chat/history_enabled", "false")).lower() in {"1", "true", "yes"}
+        if enabled and self.current_conversation_id and self.current_project_id:
+            # Only read a conversation explicitly listed under this project and version.
+            allowed_ids = {str(item["conversation_id"]) for item in
+                           self.repository.list_conversations(self.current_project_id, version_id)}
+            if self.current_conversation_id in allowed_ids:
+                transcript = self.repository.conversation_transcript(self.current_conversation_id)
+                history_context = build_conversation_context(
+                    transcript,
+                    self.model_settings.value("chat/history_turns", "3"),
+                    self.model_settings.value("chat/history_char_budget", "6000"),
+                )
         self.statusBar().showMessage("正在检索代码并生成带引用的回答…")
         self.tasks.start("answer", lambda token, emit: workflows.answer(
             self.embedding_service, self.vector_service, self.repository, self.chat_service,
             version_id, question, embedding_config, chat_config, token, emit,
-            self.chat_panel.analysis_mode()))
+            self.chat_panel.analysis_mode(), history_context))
 
     def _answer_delta(self, text: str) -> None:
         self.chat_panel.append_stream(text)
@@ -2015,6 +2029,16 @@ class CodeLensWindow(QMainWindow):
             analysis_note = "证据评估不可用，按向量相关性选择代码；不计算回答可靠度。"
         if payload.get("assessment_stats", {}).get("calibration_fallback"):
             analysis_note += " 校准未完成，已沿用多维评分排序。"
+        metrics = payload.get("chat_metrics") or {}
+        if metrics:
+            usage_note = (f"模型请求 {metrics.get('requests', 0)} 次 · "
+                          f"输入 {metrics.get('input_chars', 0):,} 字符 · "
+                          f"输出 {metrics.get('output_chars', 0):,} 字符 · "
+                          f"请求耗时合计 {metrics.get('elapsed_ms', 0.0) / 1000:.1f} 秒")
+            if metrics.get("prompt_tokens") is not None:
+                usage_note += (f" · API 用量 {metrics['prompt_tokens']:,} 输入 token / "
+                               f"{metrics.get('completion_tokens') or 0:,} 输出 token")
+            analysis_note += " " + usage_note + "。"
         if no_code_evidence:
             analysis_note = (f"本次检索 {candidate_count} 个候选代码块，未选出相关证据。"
                              if candidate_count else "本次没有检索到代码证据。")

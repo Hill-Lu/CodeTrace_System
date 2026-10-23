@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QCheckBox,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -80,6 +82,9 @@ class SettingsDialog(QDialog):
         self._secrets: dict[str, SecretEdit] = {}
         self._focus_targets: dict[str, QWidget] = {}
         self._test_results: dict[str, QLabel] = {}
+        self._history_enabled: QCheckBox | None = None
+        self._history_turns: QSpinBox | None = None
+        self._history_budget: QSpinBox | None = None
         self._test_kind: str | None = None
         self._busy = False
 
@@ -138,6 +143,27 @@ class SettingsDialog(QDialog):
         self._add_field(form, "chat/model", "Chat 模型",
                         self.settings.value("chat/model", ""), "请输入服务平台提供的 Chat 模型名称")
         self._add_secret(form, "chat/key", "Chat API 密钥", self.settings.value("chat/key", ""))
+        self._history_enabled = QCheckBox("允许将近期已完成问答发送给 Chat API，用于理解连续追问")
+        self._history_enabled.setChecked(str(self.settings.value("chat/history_enabled", "false")).lower()
+                                         in {"1", "true", "yes"})
+        form.addRow("多轮上下文", self._history_enabled)
+        self._history_turns = QSpinBox()
+        self._history_turns.setRange(0, 20)
+        self._history_turns.setValue(max(0, min(20, int(self.settings.value("chat/history_turns", "3") or 3))))
+        self._history_turns.setSuffix(" 轮")
+        self._history_turns.setToolTip("仅在启用多轮上下文后生效；0 表示不带入历史")
+        form.addRow("历史轮数上限", self._history_turns)
+        self._history_budget = QSpinBox()
+        self._history_budget.setRange(0, 30000)
+        self._history_budget.setSingleStep(500)
+        self._history_budget.setValue(max(0, min(30000, int(self.settings.value("chat/history_char_budget", "6000") or 6000))))
+        self._history_budget.setSuffix(" 字符")
+        self._history_budget.setToolTip("仅在启用多轮上下文后生效；0 表示不带入历史")
+        form.addRow("历史输入预算", self._history_budget)
+        history_hint = QLabel("历史只用于理解指代；项目事实仍以当前版本检索到的源码证据为准。未完成或取消的回答不会发送。")
+        history_hint.setWordWrap(True)
+        history_hint.setObjectName("mutedLabel")
+        form.addRow(history_hint)
         form.addRow(self._build_test_row("chat"))
         return group
 
@@ -235,6 +261,9 @@ class SettingsDialog(QDialog):
             "embedding/key": self._secrets["embedding/key"].text().strip(),
             "embedding/dimensions": "1024",
             "embedding/batch_size": "10",
+            "chat/history_enabled": "true" if self._history_enabled and self._history_enabled.isChecked() else "false",
+            "chat/history_turns": str(self._history_turns.value() if self._history_turns else 3),
+            "chat/history_char_budget": str(self._history_budget.value() if self._history_budget else 6000),
         }
 
     # ------------------------------------------------------------------ 校验

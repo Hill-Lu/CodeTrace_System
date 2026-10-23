@@ -3,6 +3,8 @@
 MODEL_KEYS = (
     "chat/url", "chat/model", "chat/key", "embedding/url", "embedding/key",
     "embedding/model", "embedding/dimensions", "embedding/batch_size",
+    "chat/history_enabled",
+    "chat/history_turns", "chat/history_char_budget",
 )
 FIXED_EMBEDDING = {
     "embedding/model": "text-embedding-v4",
