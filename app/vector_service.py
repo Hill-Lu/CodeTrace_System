@@ -16,6 +16,21 @@ def _normalize(vector: list[float]) -> list[float]:
     return [value / norm for value in vector] if norm else vector
 
 
+def _write_faiss_index(index, path: Path) -> None:
+    """Let Python handle Unicode filenames instead of the native narrow-path API."""
+    import faiss
+    with path.open("wb") as stream:
+        writer = faiss.PyCallbackIOWriter(stream.write)
+        faiss.write_index(index, writer)
+
+
+def _read_faiss_index(path: Path):
+    import faiss
+    with path.open("rb") as stream:
+        reader = faiss.PyCallbackIOReader(stream.read)
+        return faiss.read_index(reader)
+
+
 class VectorService:
     """优先使用 FAISS；后备使用 NumPy 磁盘矩阵和分块检索。"""
 
@@ -66,7 +81,7 @@ class VectorService:
                 import numpy as np
                 index = faiss.IndexFlatIP(dimensions)
                 index.add(np.asarray(normalized, dtype="float32"))
-                faiss.write_index(index, str(staged_faiss))
+                _write_faiss_index(index, staged_faiss)
                 staged, index_path = staged_faiss, faiss_path
             except (ImportError, RuntimeError, AttributeError):
                 import numpy as np
@@ -132,7 +147,7 @@ class VectorService:
                         raise ValueError("Embedding 向量维度与配置不一致")
                     index.add(np.asarray([_normalize(vector)], dtype="float32"))
                     metadata.append((chunk_id, chunk_hash))
-                faiss.write_index(index, str(staged_faiss))
+                _write_faiss_index(index, staged_faiss)
                 staged, index_path = staged_faiss, faiss_path
             else:
                 import numpy as np
@@ -191,7 +206,7 @@ class VectorService:
             try:
                 import faiss
                 import numpy as np
-                loaded = faiss.read_index(str(path))
+                loaded = _read_faiss_index(path)
                 values, rows = loaded.search(np.asarray([query], dtype="float32"), min(top_k, loaded.ntotal))
                 scores = [(int(row), float(score)) for row, score in zip(rows[0], values[0]) if int(row) >= 0]
             except (ImportError, RuntimeError, OSError) as exc:
