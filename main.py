@@ -57,6 +57,7 @@ from ui.app_header import AppHeader
 from ui.icons import file_icon, icon
 from ui.settings_dialog import SettingsDialog
 from ui.task_progress import ProgressPanel, ProgressPeek
+from ui.update_status import UpdateStatusChip
 from ui.theme import ACCENT, apply_application_theme, current_colors, load_theme, SYNTAX_LABELS
 from ui.appearance_dialog import AppearanceDialog
 from ui.quick_start import QuickStartDialog, should_show_guide
@@ -399,6 +400,10 @@ class CodeLensWindow(QMainWindow):
         self._build_ui()
         self._apply_style()
         self._restore_layout()
+        self.update_status.clicked.connect(self._on_update_status_clicked)
+        self.updates.check_started.connect(self.update_status.set_checking)
+        self.updates.check_finished.connect(self._on_update_check_finished)
+        self.updates.busy_changed.connect(self._on_update_busy_changed)
         # 窗口完成首轮布局后再校正一次，避免旧的零宽度状态覆盖默认三栏。
         QTimer.singleShot(0, self._normalize_main_splitter_sizes)
         self.tasks.state_changed.connect(self._task_state_changed)
@@ -464,7 +469,10 @@ class CodeLensWindow(QMainWindow):
         guide_action.setShortcut("F1")
         guide_action.triggered.connect(self.open_guide)
         help_menu = self.menuBar().addMenu("帮助")
-        help_menu.addAction("检查更新", lambda: self.updates.check(manual=True))
+        self.update_action = QAction("检查更新", self)
+        self.update_action.setIcon(icon("refresh", "#46566E"))
+        self.update_action.triggered.connect(lambda: self.updates.check(manual=True))
+        help_menu.addAction(self.update_action)
         from app.release import VERSION
         help_menu.addAction("关于", lambda: QMessageBox.information(
             self, "关于 CodeTrace System", f"CodeTrace System {VERSION}\n结构化代码检索与可追溯问答\n更新站点：updates.uniquelu.cn"))
@@ -497,6 +505,10 @@ class CodeLensWindow(QMainWindow):
 
         self.status_dot = QLabel("● 就绪")
         self.status_dot.setObjectName("statusDot")
+        # 更新状态条排在状态点左侧，检查中和检查结果都在同一位置反馈。
+        self.update_status = UpdateStatusChip()
+        self.update_status.hide()
+        self.statusBar().addPermanentWidget(self.update_status)
         self.statusBar().addPermanentWidget(self.status_dot)
 
         self.content_host = QWidget()
@@ -1062,6 +1074,33 @@ class CodeLensWindow(QMainWindow):
                 QDialog.done(dialog, QDialog.DialogCode.Rejected)
         self._save_layout()
         super().closeEvent(event)
+
+    def _on_update_check_finished(self, state: str, value: str) -> None:
+        """把检查结果统一落到状态栏；窗口正在关闭时不再改动界面。"""
+        if self._closing:
+            return
+        if state == "latest":
+            self.update_status.set_latest(value)
+        elif state == "available":
+            self.update_status.set_available(value)
+        elif state == "ignored":
+            self.update_status.set_ignored(value)
+        elif state == "ready":
+            self.update_status.set_ready(value)
+        elif state == "failed":
+            self.update_status.set_error(value)
+
+    def _on_update_busy_changed(self, busy: bool) -> None:
+        # 检查期间禁用菜单入口，避免重复点击叠加后台任务。
+        self.update_action.setEnabled(not busy)
+        self.update_action.setText("正在检查更新…" if busy else "检查更新")
+
+    def _on_update_status_clicked(self) -> None:
+        state = self.update_status.state
+        if state == "available":
+            self.updates.open_offer()
+        elif state in ("error", "latest"):
+            self.updates.check(manual=True)
 
     def open_project(self) -> None:
         if not self.tasks.available:
