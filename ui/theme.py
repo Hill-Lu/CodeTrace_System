@@ -29,6 +29,14 @@ QMenu::separator { height: 1px; background: @border; margin: 5px 8px; }
 QStatusBar { background: @surface; border-top: 1px solid @border; color: @muted; padding: 2px 4px; }
 QStatusBar::item { border: none; }
 #statusDot { color: @muted; padding-right: 12px; }
+/* 状态栏更新入口：检查中、最新、可更新、失败共用一个位置。 */
+#updateChip { background: transparent; border: 1px solid transparent; border-radius: 8px; }
+#updateChip:hover { background: @hover; }
+#updateChip[state="available"] { border-color: @hover; background: @hover; }
+#updateChip[state="error"] { border-color: @border; }
+#updateChipText { color: @muted; }
+#updateChipBar { background: @border; border: none; border-radius: 3px; }
+#updateChipBar::chunk { background: @accent; border-radius: 3px; }
 
 /* ---------- 顶部装饰与品牌区 ---------- */
 #accentStrip { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 @accent, stop:0.55 @accent, stop:1 @accent); }
