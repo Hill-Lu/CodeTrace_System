@@ -821,7 +821,10 @@ class CodeLensWindow(QMainWindow):
         self.code_splitter.setChildrenCollapsible(False)
         self.code_splitter.addWidget(self.code_view)
         self.code_splitter.addWidget(chunk_panel)
-        self.code_splitter.handle(1).setToolTip("上下拖动调整代码块表格；拖到底部隐藏，再向上拖动恢复")
+        self.chunk_panel = chunk_panel
+        self._chunk_panel_expanded_height = 180
+        self.code_splitter.splitterMoved.connect(self._sync_code_chunk_button)
+        self.code_splitter.handle(1).setToolTip("上下拖动调整代码块表格；也可用顶部代码块图标收起或展开")
         self.code_splitter.setStretchFactor(0, 3)
         self.code_splitter.setStretchFactor(1, 1)
         self.code_splitter.setCollapsible(0, False)
@@ -893,12 +896,13 @@ class CodeLensWindow(QMainWindow):
         AppearanceDialog(self.settings, self._apply_theme, self).exec()
 
     def toggle_panel(self, index: int, visible: bool) -> None:
-        """显示或隐藏工作区，并按用户上次调整的宽度还原。"""
-        widget = self.panel_widgets[index]
-        if not visible and index == 1:
-            # 代码区是主工作区，始终保持可见。
-            self.panel_buttons[index].setChecked(True)
+        """按顶部开关控制项目文件区、代码块列表或问答区。"""
+        if index == 1:
+            self._toggle_code_chunks(visible)
             return
+        if index not in (0, 2):
+            return
+        widget = self.panel_widgets[index]
         if widget.isVisible() == visible:
             return
         if not visible:
@@ -906,6 +910,35 @@ class CodeLensWindow(QMainWindow):
         widget.setVisible(visible)
         if visible:
             self._restore_panel_width(index)
+
+    def _toggle_code_chunks(self, visible: bool) -> None:
+        sizes = self.code_splitter.sizes()
+        expanded = len(sizes) == 2 and sizes[1] > 0
+        if expanded == visible:
+            self._sync_code_chunk_button()
+            return
+
+        total = sum(sizes) or self.code_splitter.height() or 680
+        if visible:
+            target = min(
+                max(self._chunk_panel_expanded_height, 120),
+                max(total - 180, 80),
+            )
+            self.code_splitter.setSizes([max(1, total - target), target])
+        else:
+            if len(sizes) == 2 and sizes[1] >= 64:
+                self._chunk_panel_expanded_height = sizes[1]
+            self.code_splitter.setSizes([total, 0])
+        self._sync_code_chunk_button()
+
+    def _sync_code_chunk_button(self, *_args) -> None:
+        sizes = self.code_splitter.sizes()
+        if len(sizes) != 2:
+            return
+        expanded = sizes[1] > 0
+        if expanded and sizes[1] >= 64:
+            self._chunk_panel_expanded_height = sizes[1]
+        self.header.set_panel_state(1, expanded)
 
     def panel_minimum_widths(self) -> list[int]:
         """返回当前三栏的有效最小宽度，代码区始终保留可用宽度。"""
@@ -930,7 +963,6 @@ class CodeLensWindow(QMainWindow):
                 self.panel_buttons[index].setChecked(False)
                 final_sizes[index] = 0
         self.panel_widgets[1].setVisible(True)
-        self.panel_buttons[1].setChecked(True)
         self.main_splitter.setSizes(final_sizes)
         self._normalize_main_splitter_sizes()
         self._on_splitter_moved(0, 0)
@@ -1050,6 +1082,7 @@ class CodeLensWindow(QMainWindow):
         code_state = self.settings.value("layout/code_splitter")
         if code_state is not None:
             self.code_splitter.restoreState(code_state)
+        self._sync_code_chunk_button()
         self._normalize_main_splitter_sizes()
         self._on_splitter_moved(0, 0)
 
