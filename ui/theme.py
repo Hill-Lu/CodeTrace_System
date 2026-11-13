@@ -19,8 +19,8 @@ QLabel { background: transparent; }
 QToolTip { background: @surface; color: @text; border: none; border-radius: 6px; padding: 5px 8px; }
 
 /* ---------- 菜单与状态栏 ---------- */
-QMenuBar { background: @surface; border-bottom: 1px solid @border; padding: 3px 6px; }
-QMenuBar::item { padding: 6px 12px; border-radius: 6px; background: transparent; }
+QMenuBar { background: @surface; border-bottom: 1px solid @border; padding: 1px 6px; }
+QMenuBar::item { padding: 4px 10px; border-radius: 6px; background: transparent; }
 QMenuBar::item:selected { background: @hover; color: @accent_hover; }
 QMenu { background: @surface; border: 1px solid @border; border-radius: 10px; padding: 6px; }
 QMenu::item { padding: 7px 20px 7px 12px; border-radius: 7px; }
@@ -29,6 +29,14 @@ QMenu::separator { height: 1px; background: @border; margin: 5px 8px; }
 QStatusBar { background: @surface; border-top: 1px solid @border; color: @muted; padding: 2px 4px; }
 QStatusBar::item { border: none; }
 #statusDot { color: @muted; padding-right: 12px; }
+/* 状态栏更新入口：检查中、最新、可更新、失败共用一个位置。 */
+#updateChip { background: transparent; border: 1px solid transparent; border-radius: 8px; }
+#updateChip:hover { background: @hover; }
+#updateChip[state="available"] { border-color: @hover; background: @hover; }
+#updateChip[state="error"] { border-color: @border; }
+#updateChipText { color: @muted; }
+#updateChipBar { background: @border; border: none; border-radius: 3px; }
+#updateChipBar::chunk { background: @accent; border-radius: 3px; }
 
 /* ---------- 顶部装饰与品牌区 ---------- */
 #accentStrip { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 @accent, stop:0.55 @accent, stop:1 @accent); }
@@ -36,12 +44,13 @@ QStatusBar::item { border: none; }
 #workspaceToolbar { background: transparent; }
 #workspaceToolbar QLabel { background: transparent; }
 #mutedLabel { color: @muted; }
-#projectBadge { background: @hover; color: @accent_hover; border: 1px solid @hover; border-radius: 13px; padding: 6px 13px; font-weight: 600; }
+#projectBadge { background: @hover; color: @accent_hover; border: 1px solid @hover; border-radius: 11px; padding: 3px 9px; font-weight: 600; }
 
-#panelSegment { background: @raised; border: 1px solid @border; border-radius: 11px; }
-#panelToggle { background: transparent; color: @muted; border: 1px solid transparent; border-radius: 8px; padding: 6px 15px; font-weight: 500; }
+#panelSegment { background: @raised; border: 1px solid @border; border-radius: 9px; }
+#panelToggle { background: transparent; color: @muted; border: 1px solid transparent; border-radius: 7px; padding: 1px; }
 #panelToggle:hover { background: @hover; color: @accent_hover; }
-#panelToggle:checked { background: @surface; color: @accent_hover; border-color: @hover; font-weight: 600; }
+#panelToggle:checked { background: @surface; color: @accent_hover; border-color: @hover; }
+#panelToggle:focus { border-color: @accent; }
 
 /* ---------- 三栏卡片 ---------- */
 #panel, #chatPanel { background: @surface; border: 1px solid @border; border-radius: 8px; }
