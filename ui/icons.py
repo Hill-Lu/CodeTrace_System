@@ -102,6 +102,35 @@ def _pixmap(name: str, color: str, size: int) -> QPixmap:
         path.closeSubpath()
         painter.setBrush(QColor(color))
         painter.drawPath(path)
+    elif name in {
+        "panel_project_open", "panel_project_closed",
+        "panel_code_open", "panel_code_closed",
+        "panel_chat_open", "panel_chat_closed",
+    }:
+        painter.drawRoundedRect(_rect(painter, 2.5, 4, 19, 16, scale), 2 * scale, 2 * scale)
+        if name.startswith("panel_project"):
+            if name.endswith("_open"):
+                painter.drawLine(point(9, 5), point(9, 19))
+                painter.drawLine(point(5, 8), point(7, 8))
+                painter.drawLine(point(5, 12), point(7, 12))
+                painter.drawLine(point(5, 16), point(7, 16))
+            else:
+                painter.drawPolyline([point(6, 9), point(9, 12), point(6, 15)])
+        elif name.startswith("panel_code"):
+            if name.endswith("_open"):
+                painter.drawLine(point(4, 14), point(20, 14))
+                painter.drawLine(point(8, 8), point(16, 8))
+                painter.drawLine(point(8, 11), point(16, 11))
+            else:
+                painter.drawPolyline([point(9, 12), point(12, 15), point(15, 12)])
+        else:
+            if name.endswith("_open"):
+                painter.drawLine(point(15, 5), point(15, 19))
+                painter.drawLine(point(5, 8), point(12, 8))
+                painter.drawLine(point(5, 12), point(12, 12))
+                painter.drawLine(point(5, 16), point(12, 16))
+            else:
+                painter.drawPolyline([point(15, 9), point(18, 12), point(15, 15)])
     elif name == "layers":
         painter.drawPolyline([point(12, 3), point(20.5, 7.5), point(12, 12), point(3.5, 7.5), point(12, 3)])
         painter.drawPolyline([point(3.5, 12), point(12, 16.5), point(20.5, 12)])
