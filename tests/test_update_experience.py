@@ -90,7 +90,8 @@ class UpdateManagerStatusTests(unittest.TestCase):
     def test_results_are_published_to_the_status_channel(self):
         latest = {"manifest": dict(manifest({"CodeTraceApp.exe": b"app"}), version="1.0.7"),
                   "envelope": b"{}", "download_size": 3}
-        self.manager._result("update-check", "success", latest)
+        with patch("ui.update_manager.VERSION", "1.0.7"):
+            self.manager._result("update-check", "success", latest)
         self.assertEqual(self.finished, [("latest", "1.0.7")])
 
         available = {"manifest": manifest({"CodeTraceApp.exe": b"app"}),
