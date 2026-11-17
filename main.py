@@ -77,7 +77,9 @@ class CompactFileTree(QTreeWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setIndentation(18)
+        self.setIndentation(14)
+        self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.header().setStretchLastSection(True)
         self.setIconSize(QSize(16, 16))
         self.setUniformRowHeights(True)
         self.setHeaderHidden(True)
@@ -462,7 +464,7 @@ class CodeLensWindow(QMainWindow):
         settings_action.setIcon(icon("sparkle", "#46566E"))
         settings_action.triggered.connect(self.open_settings)
         settings_menu.addAction(settings_action)
-        self._task_actions.extend([open_action, zip_action, vector_action, rescan_action, settings_action])
+        self._task_actions.extend([open_action, zip_action, vector_action, settings_action])
         appearance_action = self.menuBar().addAction("外观与主题")
         appearance_action.triggered.connect(self.open_appearance)
         guide_action = self.menuBar().addAction("新手指南")
@@ -624,6 +626,7 @@ class CodeLensWindow(QMainWindow):
         layout.addLayout(heading)
         self.file_tree = CompactFileTree()
         filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
         self.file_filter = QLineEdit()
         self.file_filter.setPlaceholderText("筛选文件名或路径")
         self.file_filter.setClearButtonEnabled(True)
@@ -632,12 +635,15 @@ class CodeLensWindow(QMainWindow):
         self.file_filter.returnPressed.connect(self.file_tree.open_match)
         self.file_filter.installEventFilter(self.file_tree)
         filter_row.addWidget(self.file_filter, 1)
-        layout.addLayout(filter_row)
-        self.tree_toggle_button = QPushButton("展开全部")
+        self.tree_toggle_button = QPushButton()
         self.tree_toggle_button.setObjectName("ghostButton")
-        self.tree_toggle_button.setToolTip("展开全部目录")
+        self.tree_toggle_button.setFixedSize(30, 28)
+        self.tree_toggle_button.setStyleSheet("padding: 0;")
+        self.tree_toggle_button.setIconSize(QSize(18, 18))
+        self._sync_tree_toggle()
         self.tree_toggle_button.clicked.connect(self._toggle_tree_expansion)
-        layout.addWidget(self.tree_toggle_button)
+        filter_row.addWidget(self.tree_toggle_button)
+        layout.addLayout(filter_row)
         self.file_tree.itemExpanded.connect(self._sync_tree_toggle)
         self.file_tree.itemCollapsed.connect(self._sync_tree_toggle)
         self.file_filter.textChanged.connect(self._sync_tree_toggle)
@@ -664,13 +670,21 @@ class CodeLensWindow(QMainWindow):
         version_layout.setContentsMargins(0, 0, 0, 0)
         version_layout.setSpacing(6)
         layout.addWidget(self.version_section)
-        self.version_section.hide()
         version_row = QHBoxLayout()
+        version_row.setSpacing(6)
         version_row.addWidget(QLabel("版本"))
         version_row.addStretch()
         self.version_count_label = QLabel("共 0 个版本")
         self.version_count_label.setObjectName("mutedLabel")
         version_row.addWidget(self.version_count_label)
+        self.rescan_button = QPushButton()
+        self.rescan_button.setObjectName("ghostButton")
+        self.rescan_button.setFixedSize(30, 28)
+        self.rescan_button.setStyleSheet("padding: 0;")
+        self.rescan_button.setIcon(icon("refresh", "#46566E", 15))
+        self.rescan_button.setAccessibleName("重新扫描当前版本")
+        self.rescan_button.clicked.connect(self.rescan_action.trigger)
+        version_row.addWidget(self.rescan_button)
         version_layout.addLayout(version_row)
         self.version_selector = RoundedComboBox()
         self.version_selector.setObjectName("versionSelector")
@@ -681,24 +695,7 @@ class CodeLensWindow(QMainWindow):
         self.version_selector.currentIndexChanged.connect(self.on_version_selected)
         self.version_selector.currentIndexChanged.connect(self._update_version_tooltip)
         version_layout.addWidget(self.version_selector)
-        version_actions = QHBoxLayout()
-        self.version_history_button = QPushButton("版本历史")
-        self.version_history_button.setObjectName("ghostButton")
-        self.version_history_button.setEnabled(False)
-        self.version_history_button.clicked.connect(self.show_version_history)
-        version_actions.addWidget(self.version_history_button, 1)
-        rescan_button = QPushButton("重新扫描")
-        self.rescan_button = rescan_button
-        rescan_button.setEnabled(False)
-        rescan_button.setObjectName("ghostButton")
-        rescan_button.setIcon(icon("refresh", "#46566E", 15))
-        rescan_button.clicked.connect(self.rescan_current_version)
-        version_actions.addWidget(rescan_button, 1)
-        version_layout.addLayout(version_actions)
-        info = QLabel("支持：Python、Java、JavaScript、TypeScript")
-        info.setObjectName("mutedLabel")
-        info.setWordWrap(True)
-        layout.addWidget(info)
+        self._update_version_controls()
         return panel
 
     def _tree_fully_expanded(self) -> bool:
@@ -707,9 +704,11 @@ class CodeLensWindow(QMainWindow):
         return bool(directories) and all(item.isExpanded() for item in directories)
 
     def _sync_tree_toggle(self, *_args) -> None:
-        text = "收起全部" if self._tree_fully_expanded() else "展开全部"
-        self.tree_toggle_button.setText(text)
-        self.tree_toggle_button.setToolTip(text + "目录")
+        expanded = self._tree_fully_expanded()
+        text = "收起全部目录" if expanded else "展开全部目录"
+        self.tree_toggle_button.setIcon(icon("tree_collapse_all" if expanded else "tree_expand_all"))
+        self.tree_toggle_button.setToolTip(text)
+        self.tree_toggle_button.setAccessibleName(text)
 
     def _toggle_tree_expansion(self) -> None:
         if self._tree_fully_expanded():
@@ -1281,8 +1280,17 @@ class CodeLensWindow(QMainWindow):
 
     def _update_version_controls(self) -> None:
         enabled = self.tasks.available and bool(self.current_version_id)
-        for widget in (self.version_selector, self.rescan_button, self.version_history_button):
-            widget.setEnabled(enabled)
+        self.version_selector.setEnabled(enabled)
+        self.rescan_button.setEnabled(enabled)
+        reason = ""
+        if not self.current_version_id:
+            reason = "请先导入或打开项目"
+        elif not self.tasks.available:
+            reason = "请等待当前任务结束"
+        tooltip = f"重新扫描当前版本：{reason}" if reason else "重新扫描当前版本"
+        self.rescan_button.setToolTip(tooltip)
+        self.rescan_action.setToolTip(tooltip)
+        self.rescan_action.setStatusTip(tooltip)
         self.close_project_action.setEnabled(enabled)
         self.rescan_action.setEnabled(enabled)
         self.history_action.setEnabled(self.tasks.available and bool(self.current_project_id))
@@ -1340,7 +1348,7 @@ class CodeLensWindow(QMainWindow):
         self.header.set_project("")
         self.project_stack.setCurrentWidget(self.project_empty)
         self.code_stack.setCurrentWidget(self.code_empty)
-        for widget in (self.file_filter, self.tree_toggle_button, self.version_section,
+        for widget in (self.file_filter, self.tree_toggle_button,
                        self.vector_status_label, self.embed_button, self.location_label):
             widget.hide()
         self._start_new_conversation()
@@ -1936,7 +1944,7 @@ class CodeLensWindow(QMainWindow):
         self.project_root = root
         self.project_stack.setCurrentWidget(self.file_tree)
         self.code_stack.setCurrentWidget(self.code_splitter)
-        for widget in (self.file_filter, self.tree_toggle_button, self.version_section,
+        for widget in (self.file_filter, self.tree_toggle_button,
                        self.vector_status_label, self.embed_button, self.location_label):
             widget.show()
         self.project_display_name = display_name or root.name or str(root)

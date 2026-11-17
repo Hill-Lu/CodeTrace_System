@@ -31,6 +31,14 @@ def _pixmap(name: str, color: str, size: int) -> QPixmap:
     if name == "folder":
         painter.drawRoundedRect(_rect(painter, 3, 8, 18, 12, scale), 2 * scale, 2 * scale)
         painter.drawRoundedRect(_rect(painter, 3, 5, 8, 5, scale), 1.5 * scale, 1.5 * scale)
+    elif name in {"tree_expand_all", "tree_collapse_all"}:
+        painter.drawRoundedRect(_rect(painter, 2, 9, 11, 9, scale), scale, scale)
+        painter.drawPolyline([point(2, 9), point(2, 6), point(7, 6), point(9, 9)])
+        direction = 1 if name == "tree_expand_all" else -1
+        for y in (8, 15):
+            painter.drawPolyline([point(16, y - direction * 2),
+                                  point(19.5, y + direction * 2),
+                                  point(23, y - direction * 2)])
     elif name == "file":
         path = QPainterPath(point(6, 3))
         path.lineTo(point(15, 3))
