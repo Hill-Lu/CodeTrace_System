@@ -1,5 +1,5 @@
 """Release identity. The public key is injected by the release build, never a private key."""
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 SCHEMA_VERSION = 1
 # Explicit local compatibility rules. Do not infer compatibility from a remote manifest.
 COMPATIBLE_SCHEMA_VERSIONS = (0, 1)
