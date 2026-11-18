@@ -313,6 +313,11 @@ class CascadeSplitter(QSplitter):
             owner.apply_cascade_sizes(self._drag_sizes)
         self._drag_start_sizes = []
 
+    @staticmethod
+    def _side_width(requested: int, minimum: int) -> int:
+        # Leave a small deliberate overshoot beyond the minimum before collapsing.
+        return 0 if requested <= minimum - 40 else max(minimum, requested)
+
     def _sizes_for_drag(self, delta: int) -> list[int]:
         """按拖动方向先压缩代码区，再级联压缩另一侧。"""
         sizes = list(self._drag_start_sizes)
@@ -327,14 +332,10 @@ class CascadeSplitter(QSplitter):
                 code_used = min(amount, max(0, code - code_min))
                 code -= code_used
                 amount -= code_used
-                left_used = min(amount, max(0, left - left_min))
-                left -= left_used
+                left = self._side_width(left - amount, left_min) if left else 0
                 right = sum(sizes) - left - code
-                if amount > left_used:
-                    left = 0
-                    right = sum(sizes) - code
-            else:  # 向右只压缩问答区，保持问答区最小宽度
-                right = max(right_min, right - delta)
+            else:  # 向右直接压缩问答区，越过收起阈值后隐藏
+                right = self._side_width(right - delta, right_min) if right else 0
                 code = sum(sizes) - left - right
         elif self._drag_index == 1:
             if delta > 0:  # 左侧边界向右：先压缩代码区，再压缩问答区
@@ -342,14 +343,10 @@ class CascadeSplitter(QSplitter):
                 code_used = min(amount, max(0, code - code_min))
                 code -= code_used
                 amount -= code_used
-                right_used = min(amount, max(0, right - right_min))
-                right -= right_used
+                right = self._side_width(right - amount, right_min) if right else 0
                 left = sum(sizes) - code - right
-                if amount > right_used:
-                    right = 0
-                    left = sum(sizes) - code
-            else:  # 向左只压缩目录区，保持目录区最小宽度
-                left = max(left_min, left + delta)
+            else:  # 向左直接压缩目录区，越过收起阈值后隐藏
+                left = self._side_width(left + delta, left_min) if left else 0
                 code = sum(sizes) - left - right
         return [max(0, int(left)), max(0, int(code)), max(0, int(right))]
 
@@ -393,7 +390,7 @@ class CodeLensWindow(QMainWindow):
         self._panel_widths: dict[int, int] = {}
         self._failed_version_id: str | None = None
         self._active_task: str | None = None
-        self.setWindowTitle("CodeTrace System")
+        self.setWindowTitle("CodeTrace")
         self.resize(1440, 900)
         # 三栏最小宽度之和需要一个足够的窗口宽度，避免启动时被迫隐藏侧栏。
         self.setMinimumSize(self.MIN_WINDOW_WIDTH, 680)
@@ -477,7 +474,7 @@ class CodeLensWindow(QMainWindow):
         help_menu.addAction(self.update_action)
         from app.release import VERSION
         help_menu.addAction("关于", lambda: QMessageBox.information(
-            self, "关于 CodeTrace System", f"CodeTrace System {VERSION}\n结构化代码检索与可追溯问答\n更新站点：updates.uniquelu.cn"))
+            self, "关于 CodeTrace", f"CodeTrace {VERSION}\n结构化代码检索与可追溯问答\n更新站点：updates.uniquelu.cn"))
 
         self.header = AppHeader()
         self.header.panel_toggled.connect(self.toggle_panel)
@@ -957,9 +954,13 @@ class CodeLensWindow(QMainWindow):
         # 侧栏达到零宽度后才隐藏，避免拖动过程中控件突然消失。
         for index in (0, 2):
             if final_sizes[index] <= 0:
-                self._remember_panel_width(index)
+                start = self.main_splitter._drag_start_sizes
+                if len(start) == 3 and start[index] > 0:
+                    self._panel_widths[index] = start[index]
+                else:
+                    self._remember_panel_width(index)
                 self.panel_widgets[index].setVisible(False)
-                self.panel_buttons[index].setChecked(False)
+                self.header.set_panel_state(index, False)
                 final_sizes[index] = 0
         self.panel_widgets[1].setVisible(True)
         self.main_splitter.setSizes(final_sizes)
@@ -1002,7 +1003,7 @@ class CodeLensWindow(QMainWindow):
             # 空间确实不足时优先隐藏右侧栏，保留目录区和代码区的最小宽度。
             if visible[2] and sum(minimums) > total:
                 self.panel_widgets[2].setVisible(False)
-                self.panel_buttons[2].setChecked(False)
+                self.header.set_panel_state(2, False)
                 sizes[2] = 0
                 current = sum(sizes)
             if current > total:
@@ -1030,12 +1031,22 @@ class CodeLensWindow(QMainWindow):
         if not others:
             return
         fallback = self.DEFAULT_PANEL_SIZES[index]
-        target = min(max(int(self._panel_widths.get(index) or fallback), 200), max(total - 320, 200))
-        remaining = total - target
-        other_total = sum(sizes[i] for i in others) or 1
+        minimums = self.panel_minimum_widths()
+        # Reserve the other panes' minimums before distributing spare space.
+        # Proportional allocation of their entire widths lets Qt clamp the code pane
+        # afterwards and steal width back from the side pane being restored.
+        available = max(0, total - sum(minimums[i] for i in others))
+        target = min(max(int(self._panel_widths.get(index) or fallback), minimums[index]), available)
+        spare = max(0, total - target - sum(minimums[i] for i in others))
+        weights = {i: max(0, sizes[i] - minimums[i]) for i in others}
+        weight_total = sum(weights.values())
         new_sizes = list(sizes)
-        for i in others:
-            new_sizes[i] = int(round(remaining * sizes[i] / other_total))
+        remaining = spare
+        for i in others[:-1]:
+            extra = int(spare * weights[i] / weight_total) if weight_total else 0
+            new_sizes[i] = minimums[i] + extra
+            remaining -= extra
+        new_sizes[others[-1]] = minimums[others[-1]] + remaining
         new_sizes[index] = target
         self.main_splitter.setSizes(new_sizes)
         self._normalize_main_splitter_sizes()
@@ -1062,10 +1073,7 @@ class CodeLensWindow(QMainWindow):
         # 每次启动先展示完整三栏。用户可以在当前会话中隐藏侧栏，
         # 但旧版本保存的隐藏状态不能导致下次启动只剩代码区。
         for index, widget in enumerate(self.panel_widgets):
-            button = self.panel_buttons[index]
-            button.blockSignals(True)
-            button.setChecked(True)
-            button.blockSignals(False)
+            self.header.set_panel_state(index, True)
             widget.setVisible(True)
         state = self.settings.value("layout/main_splitter")
         sizing_version = self.settings.value("layout/sizing_version", 0, type=int)
@@ -2225,16 +2233,18 @@ class CodeLensWindow(QMainWindow):
 
 
 def main() -> int:
+    from app.windows_support import set_taskbar_identity
+    set_taskbar_identity()
     app = QApplication(sys.argv)
     from ui.application_icon import apply_application_icon
     apply_application_icon(app)
-    app.setApplicationName("CodeTrace System")
+    app.setApplicationName("CodeTrace")
     app.setOrganizationName("ASTSystem")
     data = application_data_dir()
     data.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(data / "instance.lock"))
     if not lock.tryLock(0):
-        QMessageBox.information(None, "CodeTrace System", "程序已经运行，请切换到已打开的窗口。")
+        QMessageBox.information(None, "CodeTrace", "程序已经运行，请切换到已打开的窗口。")
         return 0
     import ctypes
     # Installer/uninstaller use this mutex to ask for normal exit, never forced closure.

@@ -1,5 +1,21 @@
 """Small native Windows integrations; preserve standard error severity symbols."""
 import ctypes
+import sys
+
+# Stable across versions and shared with installer shortcuts; independent of data paths.
+APP_USER_MODEL_ID = "CodeTrace.Desktop"
+
+
+def set_taskbar_identity():
+    if sys.platform != "win32":
+        return
+    call = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+    call.argtypes = [ctypes.c_wchar_p]
+    call.restype = ctypes.c_long
+    result = call(APP_USER_MODEL_ID)
+    if result < 0:
+        raise OSError(result, "无法设置 CodeTrace 任务栏标识")
+
 
 
 def refresh_shell_icon(path):
@@ -9,7 +25,7 @@ def refresh_shell_icon(path):
     shell.SHChangeNotify(0x08000000, 0, None, None)
 
 
-def show_error(text, title="CodeTrace System"):
+def show_error(text, title="CodeTrace"):
     user, kernel = ctypes.windll.user32, ctypes.windll.kernel32
     pointer = ctypes.c_void_p
     kernel.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
