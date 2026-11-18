@@ -7,8 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from app.chat_service import build_evidence_context, evidence_level
-from app.database import Repository
+from app.qa.chat_service import build_evidence_context, evidence_level
+from app.storage.database import Repository
 from app.models import FIXED_LINE_CHUNK_MODE
 
 
@@ -23,7 +23,7 @@ class CoreWorkflowTests(unittest.TestCase):
 
     def project_service(self):
         try:
-            from app.project_service import ProjectService
+            from app.projects.project_service import ProjectService
         except ModuleNotFoundError as exc:
             self.skipTest(f"缺少项目依赖：{exc.name}")
         return ProjectService(self.repository, self.root / "storage")

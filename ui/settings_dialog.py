@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from app.model_settings import ModelSettings
+from app.storage.model_settings import ModelSettings
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from .icons import icon
 from .theme import set_tone
-from app.task_control import TaskController
+from app.runtime.task_control import TaskController
 from app.workflows import test_connection
 
 

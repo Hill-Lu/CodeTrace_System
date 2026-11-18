@@ -10,10 +10,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEventLoop, QTimer, QSettings
 from PySide6.QtWidgets import QApplication
 
-from app.task_control import TaskController, TaskCancelled, CancellationToken
-from app.database import Repository
-from app.project_service import ProjectService
-from app.vector_service import VectorService
+from app.runtime.task_control import TaskController, TaskCancelled, CancellationToken
+from app.storage.database import Repository
+from app.projects.project_service import ProjectService
+from app.retrieval.vector_service import VectorService
 from app.models import EmbeddingResult
 from ui.settings_dialog import SettingsDialog
 
@@ -101,8 +101,8 @@ class ControllerTests(unittest.TestCase):
     def test_settings_close_cancels_and_waits(self):
         with tempfile.TemporaryDirectory() as root:
             from pathlib import Path
-            from app.database import Repository
-            from app.model_settings import ModelSettings
+            from app.storage.database import Repository
+            from app.storage.model_settings import ModelSettings
             settings = ModelSettings(Repository(Path(root) / "settings.sqlite3"))
             settings.save({"chat/url": "https://example.invalid/v1", "chat/model": "test", "chat/key": "fake"})
             dialog = SettingsDialog(settings)

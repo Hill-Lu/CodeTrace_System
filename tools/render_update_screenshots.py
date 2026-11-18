@@ -20,7 +20,7 @@ from PySide6.QtCore import QRect, QSettings
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication
 
-from app.database import Repository
+from app.storage.database import Repository
 import main as main_module
 from ui.theme import apply_application_theme, load_theme
 from ui.update_progress_dialog import UpdateProgressWindow

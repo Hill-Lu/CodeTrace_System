@@ -10,14 +10,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from app.assessment_service import EvidenceAssessmentService
-from app.database import Repository
-from app.evidence_service import candidate_count, calculate_reliability, fallback_query_plan
-from app.evidence_service import evidence_score
-from app.project_service import ProjectService
-from app.relation_service import extract_symbol_relations
-from app.retrieval_service import RetrievalService
-from app.vector_service import VectorService
+from app.qa.assessment_service import EvidenceAssessmentService
+from app.storage.database import Repository
+from app.qa.evidence_service import candidate_count, calculate_reliability, fallback_query_plan
+from app.qa.evidence_service import evidence_score
+from app.projects.project_service import ProjectService
+from app.retrieval.relation_service import extract_symbol_relations
+from app.retrieval.retrieval_service import RetrievalService
+from app.retrieval.vector_service import VectorService
 from app.models import EmbeddingResult, STRUCTURED_CHUNK_MODE
 from app.workflows import answer
 
@@ -73,7 +73,7 @@ class AdaptivePipelineTests(unittest.TestCase):
                     self.assertEqual(conn.execute("SELECT COUNT(*) FROM evidences").fetchone()[0], 0)
 
     def test_no_evidence_prompt_does_not_invent_project_facts(self):
-        from app.chat_service import ChatService
+        from app.qa.chat_service import ChatService
         messages = ChatService._messages("这个项目如何登录？", "[NO_CODE_EVIDENCE]", "fake",
                                          "https://example.invalid", "test")
         self.assertIn("不要凭通用知识编造", messages[0]["content"])

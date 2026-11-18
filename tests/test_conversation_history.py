@@ -17,8 +17,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QLabel, QTextBrowser
 
-from app.database import SCHEMA, Repository
-from app.project_service import ProjectService
+from app.storage.database import SCHEMA, Repository
+from app.projects.project_service import ProjectService
 from main import CodeLensWindow
 from ui.chat_panel import ChatPanel
 

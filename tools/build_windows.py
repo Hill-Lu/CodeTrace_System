@@ -10,7 +10,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from app.release import VERSION
+from app.updates.release import VERSION
 
 
 def run(*args):
@@ -45,7 +45,7 @@ def main():
         import base64
         if len(base64.b64decode(key, validate=True)) != 32:
             raise ValueError("发布公钥格式错误")
-    hook.write_text("import app.release\napp.release.UPDATE_PUBLIC_KEY = " + repr(key) + "\n", encoding="utf-8")
+    hook.write_text("from app.updates import release\nrelease.UPDATE_PUBLIC_KEY = " + repr(key) + "\n", encoding="utf-8")
     common = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--noupx", "--windowed", "--paths", ROOT,
               "--runtime-hook", hook, "--distpath", ROOT / "dist", "--workpath", ROOT / "build", "--specpath", ROOT / "build"]
     targets = [("main.py", "CodeTraceApp", False), ("tools/launcher.py", "CodeTrace_System", True), ("tools/updater.py", "CodeTraceUpdater", True)]

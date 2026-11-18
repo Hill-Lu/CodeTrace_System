@@ -6,10 +6,10 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-from app.database import Repository
-from app.embedding_service import embedding_cache_key, embedding_input_hash, pack_vector, unpack_vector
-from app.project_service import ProjectService
-from app.vector_service import VectorService
+from app.storage.database import Repository
+from app.retrieval.embedding_service import embedding_cache_key, embedding_input_hash, pack_vector, unpack_vector
+from app.projects.project_service import ProjectService
+from app.retrieval.vector_service import VectorService
 
 
 class EmbeddingResumeTests(unittest.TestCase):

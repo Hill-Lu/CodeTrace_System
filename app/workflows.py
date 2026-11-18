@@ -3,13 +3,13 @@ from contextlib import aclosing
 import logging
 import struct
 from app.models import EMBEDDING_TEXT_VERSION, EmbeddingResult
-from app.embedding_service import embedding_cache_key, embedding_input_hash, pack_vector, unpack_vector
+from app.retrieval.embedding_service import embedding_cache_key, embedding_input_hash, pack_vector, unpack_vector
 
-from .chat_service import build_evidence_context, shrink_conversation_context
-from .assessment_service import EvidenceAssessmentService, is_context_overflow
-from .evidence_service import calculate_reliability, fallback_query_plan, make_excerpt, serializable_plan
-from .retrieval_service import RetrievalService
-from .project_service import ProjectService
+from app.qa.chat_service import build_evidence_context, shrink_conversation_context
+from app.qa.assessment_service import EvidenceAssessmentService, is_context_overflow
+from app.qa.evidence_service import calculate_reliability, fallback_query_plan, make_excerpt, serializable_plan
+from app.retrieval.retrieval_service import RetrievalService
+from app.projects.project_service import ProjectService
 
 logger = logging.getLogger(__name__)
 

@@ -13,7 +13,7 @@ import tree_sitter_java
 import tree_sitter_javascript
 import tree_sitter_typescript
 
-from .models import CodeChunk, FileRecord, FIXED_LINE_CHUNK_MODE, STRUCTURED_CHUNK_MODE
+from app.models import CodeChunk, FileRecord, FIXED_LINE_CHUNK_MODE, STRUCTURED_CHUNK_MODE
 
 
 GRAMMARS = {

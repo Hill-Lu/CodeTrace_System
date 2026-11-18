@@ -12,11 +12,11 @@ import time
 from PySide6.QtCore import QObject, QTimer, Signal, Qt
 from PySide6.QtWidgets import QMessageBox, QProgressDialog
 
-from app.release import VERSION, UPDATE_ORIGIN, UPDATE_PUBLIC_KEY, SCHEMA_VERSION
-from app.installation import install_root
-from app.storage_paths import application_data_dir
-from app.task_control import TaskController
-from app.update_core import MAX_MANIFEST, UpdateError, assemble, atomic_json, download_size, network_open, verify_manifest, version_tuple
+from app.updates.release import VERSION, UPDATE_ORIGIN, UPDATE_PUBLIC_KEY, SCHEMA_VERSION
+from app.updates.installation import install_root
+from app.storage.storage_paths import application_data_dir
+from app.runtime.task_control import TaskController
+from app.updates.update_core import MAX_MANIFEST, UpdateError, assemble, atomic_json, download_size, network_open, verify_manifest, version_tuple
 
 
 class UpdateManager(QObject):

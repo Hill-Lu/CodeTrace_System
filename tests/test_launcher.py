@@ -71,7 +71,7 @@ class LauncherTests(TestCase):
 
 class NativeDialogIconTests(TestCase):
     def test_native_error_keeps_error_symbol_and_sets_caption_icon(self):
-        from app import windows_support
+        from app.runtime import windows_support
         windll = MagicMock()
         user = windll.user32
         windll.kernel32.GetModuleHandleW.return_value = 789

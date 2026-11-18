@@ -7,7 +7,7 @@ from unittest import TestCase
 from unittest.mock import MagicMock, patch
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from app.update_core import atomic_json
+from app.updates.update_core import atomic_json
 from tools import updater
 from tests.test_updates import manifest
 

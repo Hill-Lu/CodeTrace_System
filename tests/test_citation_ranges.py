@@ -3,8 +3,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from app.assessment_service import answer_citation_numbers, citation_numbers, EvidenceAssessmentService
-from app.evidence_service import fallback_query_plan, calculate_reliability
+from app.qa.assessment_service import answer_citation_numbers, citation_numbers, EvidenceAssessmentService
+from app.qa.evidence_service import fallback_query_plan, calculate_reliability
 
 
 class CitationRangeTests(unittest.TestCase):

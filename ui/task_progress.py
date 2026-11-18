@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from .icons import icon
 
 
-from app.task_control import TaskCancelled
+from app.runtime.task_control import TaskCancelled
 
 
 class ProgressPanel(QWidget):

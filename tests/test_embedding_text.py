@@ -8,11 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from app.database import Repository, SCHEMA
-from app.embedding_service import EmbeddingService, chunk_text
+from app.storage.database import Repository, SCHEMA
+from app.retrieval.embedding_service import EmbeddingService, chunk_text
 from app.models import CodeChunk, EmbeddingResult, EMBEDDING_TEXT_VERSION
-from app.project_service import ProjectService
-from app.vector_service import VectorService
+from app.projects.project_service import ProjectService
+from app.retrieval.vector_service import VectorService
 
 
 class EmbeddingTextTests(unittest.TestCase):

@@ -14,9 +14,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QSettings, QEventLoop, QTimer, Qt
 from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QVBoxLayout
 
-from app.chat_service import ChatService, IncompleteAnswerError
-from app.database import Repository
-from app.project_service import ProjectService
+from app.qa.chat_service import ChatService, IncompleteAnswerError
+from app.storage.database import Repository
+from app.projects.project_service import ProjectService
 from main import CodeLensWindow
 from ui.chat_panel import AssistantBubble, EvidenceCard, ProgressBubble, SystemNote, UserBubble
 from ui.settings_dialog import SettingsDialog
@@ -99,14 +99,14 @@ class ChatStreamServiceTests(unittest.TestCase):
                 self.assertEqual(client.chat.completions.create.call_count, 1)
                 self.assertTrue(stream.closed)
 
-    @patch("app.chat_service.time.sleep")
+    @patch("app.qa.chat_service.time.sleep")
     def test_retry_only_before_first_text(self, sleep):
         service, client, stream = make_service([chunk("完整回答", "stop")], retries=1)
         client.chat.completions.create.side_effect = [OSError("connection failed"), stream]
         self.assertEqual("".join(service.stream_answer(*ARGS)), "完整回答")
         self.assertEqual(client.chat.completions.create.call_count, 2)
 
-    @patch("app.chat_service.time.sleep")
+    @patch("app.qa.chat_service.time.sleep")
     def test_request_failure_is_reported_and_client_closed(self, sleep):
         service, client, _stream = make_service([], retries=1)
         client.chat.completions.create.side_effect = OSError("secret test-key")
@@ -315,7 +315,7 @@ class ChatStreamIntegrationTests(unittest.TestCase):
         self.assertTrue(self.window.chat_panel.ask_button.isEnabled())
 
     def test_daily_chat_without_evidence_is_saved_and_shows_low_relevance(self):
-        from app.evidence_service import fallback_query_plan
+        from app.qa.evidence_service import fallback_query_plan
         self.window.chat_service, _, _ = make_service([chunk("你好！有什么可以帮你？", "stop")])
         self.window.chat_panel.input.setPlainText("你好")
         with patch("app.workflows.EvidenceAssessmentService.plan", AsyncMock(return_value=fallback_query_plan("你好"))), \

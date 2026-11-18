@@ -12,8 +12,8 @@ import hashlib
 import struct
 from typing import Any, Callable
 
-from .models import CodeChunk, EmbeddingResult
-from .models import EMBEDDING_TEXT_VERSION
+from app.models import CodeChunk, EmbeddingResult
+from app.models import EMBEDDING_TEXT_VERSION
 
 
 def chunk_text(chunk: Any) -> str:

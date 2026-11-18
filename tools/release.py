@@ -8,8 +8,8 @@ import sys
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.release import VERSION, SCHEMA_VERSION, UPDATER_PROTOCOL, UPDATE_ORIGIN
-from app.update_core import atomic_json, digest, validate_manifest
+from app.updates.release import VERSION, SCHEMA_VERSION, UPDATER_PROTOCOL, UPDATE_ORIGIN
+from app.updates.update_core import atomic_json, digest, validate_manifest
 
 
 def main():

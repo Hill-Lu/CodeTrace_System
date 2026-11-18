@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
-from app.database import Repository
+from app.storage.database import Repository
 from main import CodeLensWindow
 from ui.quick_start import EXAMPLE_QUESTIONS, PAGES, QuickStartDialog, should_show_guide
 

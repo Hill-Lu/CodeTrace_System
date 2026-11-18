@@ -5,10 +5,10 @@ import subprocess
 import sys
 import time
 import traceback
-from app.installation import read_pointer
-from app.update_core import controlled_file
-from app.storage_paths import application_data_dir
-from app.windows_support import refresh_shell_icon, show_error
+from app.updates.installation import read_pointer
+from app.updates.update_core import controlled_file
+from app.storage.storage_paths import application_data_dir
+from app.runtime.windows_support import refresh_shell_icon, show_error
 
 
 def wait_process(pid):

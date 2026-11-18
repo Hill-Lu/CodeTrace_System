@@ -13,7 +13,7 @@ from typing import Any
 from datetime import datetime, timezone
 
 from .evidence_service import QueryPlan, evidence_score, estimate_tokens, make_excerpt, normalize_query_plan
-from .task_control import TaskCancelled
+from app.runtime.task_control import TaskCancelled
 
 log = logging.getLogger(__name__)
 

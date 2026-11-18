@@ -10,11 +10,11 @@ from pathlib import Path, PurePosixPath
 from typing import Callable
 from uuid import uuid4
 
-from .database import Repository
+from app.storage.database import Repository
 from .file_service import FileService
-from .models import ProjectVersion
+from app.models import ProjectVersion
 from .parser_service import ParserService
-from .relation_service import extract_symbol_relations
+from app.retrieval.relation_service import extract_symbol_relations
 
 MAX_ZIP_FILES = 10000
 MAX_ZIP_BYTES = 512 * 1024 * 1024

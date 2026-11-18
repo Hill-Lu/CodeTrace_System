@@ -5,9 +5,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtCore import QSettings
-from app.database import Repository
-from app.database_reset import backup_and_clear
-from app.model_settings import ModelSettings, migrate_model_settings, FIXED_EMBEDDING
+from app.storage.database import Repository
+from app.storage.database_reset import backup_and_clear
+from app.storage.model_settings import ModelSettings, migrate_model_settings, FIXED_EMBEDDING
 
 
 class ModelSettingsTests(unittest.TestCase):

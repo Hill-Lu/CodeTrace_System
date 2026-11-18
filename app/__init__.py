@@ -1,1 +1,1 @@
-"""Project import, parsing, and persistence services."""
+"""CodeTrace services and workflow orchestration."""

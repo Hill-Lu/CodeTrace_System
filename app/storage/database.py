@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 from contextlib import contextmanager
 
-from .models import (
+from app.models import (
     CodeChunk, FileRecord, ProjectVersion, EMBEDDING_TEXT_VERSION,
     FIXED_LINE_CHUNK_MODE, STRUCTURED_CHUNK_MODE,
 )
@@ -118,7 +118,7 @@ class Repository:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as conn:
-            from .release import SCHEMA_VERSION
+            from app.updates.release import SCHEMA_VERSION
             if conn.execute("PRAGMA user_version").fetchone()[0] > SCHEMA_VERSION:
                 raise RuntimeError("数据库由更新版本创建，请使用兼容的新版本程序")
             conn.executescript(SCHEMA)
@@ -551,7 +551,7 @@ class Repository:
                          "(SELECT version_id FROM project_versions WHERE project_id=?)", (project_id,))
 
     def list_project_history(self) -> list[dict]:
-        from .project_availability import project_availability
+        from app.projects.project_availability import project_availability
         with self.connection() as conn:
             projects = conn.execute(
                 "SELECT p.*, h.last_opened_at FROM projects p JOIN project_history h USING(project_id) "

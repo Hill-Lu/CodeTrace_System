@@ -3,8 +3,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app.project_availability import project_availability
-from app.database import Repository
+from app.projects.project_availability import project_availability
+from app.storage.database import Repository
 
 
 class ProjectAvailabilityTests(unittest.TestCase):
@@ -18,7 +18,7 @@ class ProjectAvailabilityTests(unittest.TestCase):
         self.assertTrue(project_availability(self.version)["available"])
 
     def test_permission_denied_is_not_reported_as_missing(self):
-        with patch("app.project_availability.os.scandir", side_effect=PermissionError("denied")):
+        with patch("app.projects.project_availability.os.scandir", side_effect=PermissionError("denied")):
             result = project_availability(self.version)
         self.assertFalse(result["available"])
         self.assertIn("无访问权限", result["availability"])
@@ -51,7 +51,7 @@ class ProjectAvailabilityTests(unittest.TestCase):
         self.assertFalse(project_availability(self.version)["available"])
 
     def test_other_io_error_has_connection_guidance(self):
-        with patch("app.project_availability.os.scandir", side_effect=OSError("device unavailable")):
+        with patch("app.projects.project_availability.os.scandir", side_effect=OSError("device unavailable")):
             result = project_availability(self.version)
         self.assertIn("暂时无法访问", result["availability"])
         self.assertIn("磁盘或网络", result["availability_detail"])
@@ -69,7 +69,7 @@ class ProjectAvailabilityTests(unittest.TestCase):
         repository.create_version(ProjectVersion("v", "p", "demo", 1, "directory", str(self.root),
                                                 str(self.root), "hash", "ready", "now"))
         repository.record_project_opened("p", "v", "now")
-        with patch("app.project_availability.os.scandir", side_effect=PermissionError("denied")):
+        with patch("app.projects.project_availability.os.scandir", side_effect=PermissionError("denied")):
             row = repository.list_project_history()[0]
         self.assertFalse(row["available"])
         self.assertIn("无访问权限", row["availability"])

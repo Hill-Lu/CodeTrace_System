@@ -9,8 +9,8 @@ from uuid import uuid4
 
 from tree_sitter import Parser
 
-from .models import STRUCTURED_CHUNK_MODE
-from .parser_service import GRAMMARS
+from app.models import STRUCTURED_CHUNK_MODE
+from app.projects.parser_service import GRAMMARS
 
 
 def extract_symbol_relations(version_id: str, files: list, chunks: list) -> list[tuple]:

@@ -7,9 +7,9 @@ from unittest.mock import Mock, patch
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 from main import CodeLensWindow
-from app.database import Repository
+from app.storage.database import Repository
 from ui.application_icon import application_icon
-from app import windows_support
+from app.runtime import windows_support
 
 
 class CaptainChangesTests(unittest.TestCase):

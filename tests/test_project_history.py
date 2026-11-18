@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.database import Repository
+from app.storage.database import Repository
 from app.models import ProjectVersion
 
 

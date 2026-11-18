@@ -7,9 +7,9 @@ def run(report_path):
     import numpy as np
     import faiss
     from tree_sitter import Parser
-    from app.parser_service import GRAMMARS
+    from app.projects.parser_service import GRAMMARS
     from PySide6.QtWidgets import QApplication, QWidget
-    from app.release import VERSION, UPDATE_PUBLIC_KEY
+    from app.updates.release import VERSION, UPDATE_PUBLIC_KEY
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     import openai
     samples = {"python": b"def f(): return 1", "java": b"class A { int f(){return 1;} }",

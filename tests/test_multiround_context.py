@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
-from app.chat_service import (
+from app.qa.chat_service import (
     ChatService,
     build_conversation_context,
     shrink_conversation_context,

@@ -7,7 +7,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .models import STRUCTURED_CHUNK_MODE
+from app.models import STRUCTURED_CHUNK_MODE
 
 
 @dataclass

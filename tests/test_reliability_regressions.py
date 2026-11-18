@@ -8,12 +8,12 @@ from unittest.mock import patch
 from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
-from app.assessment_service import EvidenceAssessmentService
-from app.evidence_service import calculate_reliability, fallback_query_plan
-from app.database import Repository
+from app.qa.assessment_service import EvidenceAssessmentService
+from app.qa.evidence_service import calculate_reliability, fallback_query_plan
+from app.storage.database import Repository
 from app.models import STRUCTURED_CHUNK_MODE
-from app.project_service import ProjectService
-from app.retrieval_service import RetrievalService
+from app.projects.project_service import ProjectService
+from app.retrieval.retrieval_service import RetrievalService
 from ui.chat_panel import ChatPanel
 
 CONFIG = {"api_key": "fake", "base_url": "https://example.invalid", "model": "test", "dimensions": 1}

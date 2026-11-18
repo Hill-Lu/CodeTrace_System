@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
-from app.chat_service import ChatService, build_evidence_context
+from app.qa.chat_service import ChatService, build_evidence_context
 from app.models import SearchResult, STRUCTURED_CHUNK_MODE
 from app.workflows import _normalized_vector_score, answer, search
 

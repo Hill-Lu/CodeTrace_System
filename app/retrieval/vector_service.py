@@ -8,7 +8,7 @@ import hashlib
 from pathlib import Path
 from uuid import uuid4
 
-from .models import EMBEDDING_TEXT_VERSION, EmbeddingResult, SearchResult, VectorIndex
+from app.models import EMBEDDING_TEXT_VERSION, EmbeddingResult, SearchResult, VectorIndex
 
 
 def _normalize(vector: list[float]) -> list[float]:

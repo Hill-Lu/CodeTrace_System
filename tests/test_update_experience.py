@@ -20,9 +20,9 @@ from PySide6.QtCore import QPointF, QSettings, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
-from app.database import Repository
-from app.task_control import TaskController
-from app.update_core import UpdateError, atomic_json
+from app.storage.database import Repository
+from app.runtime.task_control import TaskController
+from app.updates.update_core import UpdateError, atomic_json
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from tests.test_updates import manifest

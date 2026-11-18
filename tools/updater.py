@@ -14,11 +14,11 @@ import sys
 import time
 from uuid import uuid4
 
-from app.release import UPDATE_PUBLIC_KEY
-from app.installation import read_pointer
-from app.database_upgrade import database_version
-from app.storage_paths import application_data_dir, DATABASE_FILENAME
-from app.update_core import atomic_json, controlled_file, verify_directory, verify_manifest, version_tuple
+from app.updates.release import UPDATE_PUBLIC_KEY
+from app.updates.installation import read_pointer
+from app.storage.database_upgrade import database_version
+from app.storage.storage_paths import application_data_dir, DATABASE_FILENAME
+from app.updates.update_core import atomic_json, controlled_file, verify_directory, verify_manifest, version_tuple
 
 
 def report_none(key, detail=""):

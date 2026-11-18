@@ -2,10 +2,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.database import Repository
+from app.storage.database import Repository
 from app.models import EmbeddingResult
-from app.project_service import ProjectService
-from app.vector_service import VectorService
+from app.projects.project_service import ProjectService
+from app.retrieval.vector_service import VectorService
 
 
 class UnicodeVectorTests(unittest.TestCase):

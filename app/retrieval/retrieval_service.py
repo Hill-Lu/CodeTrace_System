@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections import defaultdict
 import re
 
-from .evidence_service import QueryPlan, candidate_count, fallback_query_plan
-from .models import STRUCTURED_CHUNK_MODE
+from app.qa.evidence_service import QueryPlan, candidate_count, fallback_query_plan
+from app.models import STRUCTURED_CHUNK_MODE
 
 
 def _normalized(score: float) -> float:

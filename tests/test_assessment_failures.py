@@ -7,11 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from app.assessment_service import EvidenceAssessmentService
-from app.database import Repository
-from app.evidence_service import fallback_query_plan
+from app.qa.assessment_service import EvidenceAssessmentService
+from app.storage.database import Repository
+from app.qa.evidence_service import fallback_query_plan
 from app.models import STRUCTURED_CHUNK_MODE
-from app.task_control import TaskCancelled, CancellationToken
+from app.runtime.task_control import TaskCancelled, CancellationToken
 
 
 CONFIG = {"api_key": "SECRET-DO-NOT-STORE", "base_url": "https://private.invalid/v1", "model": "test-model"}
@@ -114,7 +114,7 @@ class AssessmentFailureTests(unittest.TestCase):
 
     def test_database_failure_does_not_discard_successful_results(self):
         with patch.object(self.repo, "save_assessment_failures", side_effect=RuntimeError("SECRET-DO-NOT-STORE")), \
-                self.assertLogs("app.assessment_service", level="ERROR") as logs:
+                self.assertLogs("app.qa.assessment_service", level="ERROR") as logs:
             assessed, stats = self.run_assessment({"items": [item("0")]})
         self.assertEqual(set(assessed), {"0"})
         self.assertEqual(stats["failed"], 1)
@@ -224,7 +224,7 @@ class AssessmentFailureTests(unittest.TestCase):
 
     def test_search_and_answer_workflows_preserve_supplement_stats(self):
         from app import workflows
-        from app.retrieval_service import RetrievalService
+        from app.retrieval.retrieval_service import RetrievalService
         candidates = rows(2)
         retrieval = {"rows": candidates, "scores": {"0": .8, "1": .7},
                      "stats": {"total_chunks": 2}, "sources": {}}

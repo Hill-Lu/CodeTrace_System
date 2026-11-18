@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
-from .models import FileRecord
+from app.models import FileRecord
 
 
 LANGUAGES = {

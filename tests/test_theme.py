@@ -11,7 +11,7 @@ from PySide6.QtCore import QSettings
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import QApplication
 
-from app.database import Repository
+from app.storage.database import Repository
 from main import CodeLensWindow
 from ui.appearance_dialog import AppearanceDialog
 from ui.chat_panel import _MarkdownView

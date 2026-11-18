@@ -7,7 +7,7 @@ from contextlib import closing
 from uuid import uuid4
 
 from .model_settings import MODEL_KEYS
-from .release import SCHEMA_VERSION
+from app.updates.release import SCHEMA_VERSION
 
 
 def database_version(path):

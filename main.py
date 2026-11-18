@@ -40,15 +40,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.database import Repository
-from app.storage_paths import application_data_dir, DATABASE_FILENAME
-from app.model_settings import ModelSettings, migrate_model_settings
-from app.project_service import ProjectService
-from app.project_availability import project_availability
-from app.embedding_service import EmbeddingService
-from app.chat_service import (ChatService, build_conversation_context,
+from app.storage.database import Repository
+from app.storage.storage_paths import application_data_dir, DATABASE_FILENAME
+from app.storage.model_settings import ModelSettings, migrate_model_settings
+from app.projects.project_service import ProjectService
+from app.projects.project_availability import project_availability
+from app.retrieval.embedding_service import EmbeddingService
+from app.qa.chat_service import (ChatService, build_conversation_context,
                               build_evidence_context, evidence_level)
-from app.vector_service import VectorService
+from app.retrieval.vector_service import VectorService
 from ui.chat_panel import ChatPanel
 from ui.combo_box import RoundedComboBox
 from ui.code_highlighter import CodeHighlighter, HighlightTheme, language_for_path
@@ -62,7 +62,7 @@ from ui.theme import ACCENT, apply_application_theme, current_colors, load_theme
 from ui.appearance_dialog import AppearanceDialog
 from ui.quick_start import QuickStartDialog, should_show_guide
 from ui.notice_dialog import NoticeDialog
-from app.task_control import TaskController
+from app.runtime.task_control import TaskController
 from app import workflows
 
 
@@ -472,7 +472,7 @@ class CodeLensWindow(QMainWindow):
         self.update_action.setIcon(icon("refresh", "#46566E"))
         self.update_action.triggered.connect(lambda: self.updates.check(manual=True))
         help_menu.addAction(self.update_action)
-        from app.release import VERSION
+        from app.updates.release import VERSION
         help_menu.addAction("关于", lambda: QMessageBox.information(
             self, "关于 CodeTrace", f"CodeTrace {VERSION}\n结构化代码检索与可追溯问答\n更新站点：updates.uniquelu.cn"))
 
@@ -2233,7 +2233,7 @@ class CodeLensWindow(QMainWindow):
 
 
 def main() -> int:
-    from app.windows_support import set_taskbar_identity
+    from app.runtime.windows_support import set_taskbar_identity
     set_taskbar_identity()
     app = QApplication(sys.argv)
     from ui.application_icon import apply_application_icon
@@ -2250,8 +2250,8 @@ def main() -> int:
     # Installer/uninstaller use this mutex to ask for normal exit, never forced closure.
     ctypes.windll.kernel32.CreateMutexW.restype = ctypes.c_void_p
     install_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "CodeTraceSystem.Running")
-    from app.database_upgrade import database_version, rebuild_database, clear_invalid_indexes, recover_interrupted_rebuild
-    from app.release import SCHEMA_VERSION, COMPATIBLE_SCHEMA_VERSIONS
+    from app.storage.database_upgrade import database_version, rebuild_database, clear_invalid_indexes, recover_interrupted_rebuild
+    from app.updates.release import SCHEMA_VERSION, COMPATIBLE_SCHEMA_VERSIONS
     database = data / "data" / DATABASE_FILENAME
     recover_interrupted_rebuild(database)
     version = database_version(database)
@@ -2267,13 +2267,13 @@ def main() -> int:
         clear_invalid_indexes(data)
     window = CodeLensWindow()
     window.show()
-    from app.installation import report_startup_success
+    from app.updates.installation import report_startup_success
     QTimer.singleShot(0, report_startup_success)
     return app.exec()
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--runtime-smoke":
-        from app.runtime_smoke import run
+        from app.runtime.runtime_smoke import run
         raise SystemExit(run(sys.argv[2]))
     raise SystemExit(main())

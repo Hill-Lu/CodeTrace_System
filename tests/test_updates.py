@@ -11,10 +11,10 @@ from contextlib import closing
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from app.database import Repository
-from app.database_upgrade import database_version, rebuild_database, clear_invalid_indexes, recover_interrupted_rebuild
-from app.model_settings import MODEL_KEYS
-from app.update_core import (UpdateError, assemble, atomic_json, download_size, safe_path,
+from app.storage.database import Repository
+from app.storage.database_upgrade import database_version, rebuild_database, clear_invalid_indexes, recover_interrupted_rebuild
+from app.storage.model_settings import MODEL_KEYS
+from app.updates.update_core import (UpdateError, assemble, atomic_json, download_size, safe_path,
                              trusted_url, validate_manifest, verify_manifest, version_tuple)
 
 

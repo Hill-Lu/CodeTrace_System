@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.database import Repository, SCHEMA
+from app.storage.database import Repository, SCHEMA
 from app.models import FIXED_LINE_CHUNK_MODE, STRUCTURED_CHUNK_MODE
 
 

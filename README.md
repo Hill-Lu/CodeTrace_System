@@ -215,35 +215,32 @@ ZIP 解压缓存默认位置：
 
 构建锁、安装及发布步骤见 [安装与持续发布说明](docs/installation_updates.md)；1.0.1 图标更新与服务器上传步骤见 [1.0.1 发布操作](docs/RELEASE_1.0.1.md)；1.0.2 收尾与图标修复的处理步骤见 [1.0.2 发布说明](docs/RELEASE_1.0.2.md)。当前功能必须在干净 Windows 环境和正式更新站点完成端到端验收后再对外发布。
 
-## 相关文件
+## 代码结构
+
+界面与编排层：
 
 - `main.py`：桌面界面、配置向导、导入交互和语义检索。
-- `app/database.py`：SQLite 初始化、向量元数据写入和查询。
-- `app/model_settings.py`：模型配置与密钥的 SQLite 读写及旧注册表配置迁移。
-- `app/database_reset.py`：数据库维护工具，先备份并校验后清空全部业务表，不在启动时调用。
-- `app/embedding_service.py`：阿里云 Embedding 调用。
-- `app/vector_service.py`：FAISS/NumPy 向量索引和检索。
-- `app/retrieval_service.py`：按规模和问题要点合并、去重并排序候选代码块。
-- `app/assessment_service.py`、`app/evidence_service.py`：分批多维评估、问题覆盖与回答可靠度，并按批次保存失败诊断。
-- `app/relation_service.py`：遍历四种语言的 Tree-sitter 语法树，抽取轻量符号关系；目标绑定遵循上文说明的保守规则。
-- `app/project_service.py`：目录和 ZIP 导入。
-- `app/task_control.py`：单任务控制器、协作取消及线程生命周期。
-- `app/workflows.py`：后台导入、向量化、检索、问答和连接测试流程。
-- `app/parser_service.py`：Tree-sitter 语法树解析、结构化代码块提取和固定行后备分块。
-- `app/storage_paths.py`：统一应用数据目录、数据库与索引路径。
-- `app/database_upgrade.py`：数据库结构版本检查、强制重建与无效索引清理。
-- `app/installation.py`：发行安装布局、版本指针与启动成功握手。
-- `app/update_core.py`：更新清单验签、增量组装与发布逻辑（不依赖 Qt）。
-- `app/release.py`：版本号、更新站点地址与发行公钥注入点。
-- `app/runtime_smoke.py`：`--runtime-smoke` 无头启动自检。
+- `ui/`：主题、聊天面板、设置、新手指南、任务进度与更新界面等 Qt 组件。
+- `app/workflows.py`：后台任务的业务流程编排，不访问任何界面控件。
+- `app/models.py`：跨层共用的数据模型与常量，包括文件记录、向量结果、分块方式和向量化文本版本。
+
+按领域拆分的业务包：
+
+- `app/projects/`：目录与 ZIP 导入（`project_service.py`）、文件扫描与摘要（`file_service.py`）、Tree-sitter 语法树解析与结构化分块（`parser_service.py`），以及历史列表和启动恢复共用的路径可用性检查（`project_availability.py`）。
+- `app/retrieval/`：阿里云 Embedding 调用（`embedding_service.py`）、FAISS/NumPy 向量索引与检索（`vector_service.py`）、按规模和问题要点合并排序候选（`retrieval_service.py`），以及轻量符号关系抽取（`relation_service.py`）。
+- `app/qa/`：OpenAI 兼容的 Chat 流式问答（`chat_service.py`）、分批多维证据评估（`assessment_service.py`）、问题覆盖与回答可靠度（`evidence_service.py`）。
+- `app/runtime/`：单任务控制器与协作取消（`task_control.py`）、Windows 任务栏标识与资源管理器图标刷新（`windows_support.py`），以及 `--runtime-smoke` 无头自检（`runtime_smoke.py`）。
+- `app/storage/`：SQLite 初始化与查询（`database.py`）、模型配置与旧注册表迁移（`model_settings.py`）、数据库维护（`database_reset.py`）、结构版本检查与强制重建（`database_upgrade.py`），以及应用数据目录与索引路径（`storage_paths.py`）。
+- `app/updates/`：版本号、更新站点与发行公钥注入点（`release.py`）、安装布局与启动成功握手（`installation.py`）、更新清单验签与增量组装（`update_core.py`）。
+
+构建、发布与文档：
+
 - `ui/update_manager.py`：检查更新界面、每日自动检查与更新流程控制。
-- `tools/`、`packaging/`：Windows 构建、发布签名脚本、更新辅助程序与 Inno Setup 安装向导。
-- `ui/notice_dialog.py`：与应用主题一致的信息提示对话框。
 - `ui/application_icon.py`：统一设置应用图标。
-- `app/windows_support.py`：资源管理器图标刷新通知与错误提示弹窗。
-- `tools/launcher.py`：固定启动器，负责版本切换与更新收尾。
+- `ui/notice_dialog.py`：与应用主题一致的信息提示对话框。
+- `tools/`、`packaging/`：Windows 构建、发布签名脚本、更新辅助程序与 Inno Setup 安装向导。
 - `packaging/assets/`：应用图标资源。
+- `docs/schema.sql`：可独立执行的 SQLite 建库脚本。
 - `docs/VERSION_UPDATE.md`：本次版本的主要功能与界面更新说明。
 - [2026-10-15 更新说明](docs/UPDATE_2026-10-15.md)：本次项目历史、启动恢复、关闭项目及界面优化的完整记录与验收状态。
-- `docs/schema.sql`：可独立执行的 SQLite 建库脚本。
 
