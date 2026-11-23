@@ -110,7 +110,7 @@ QComboBox#analysisModeSelector QAbstractItemView { background: @surface; color: 
 QComboBox#analysisModeSelector::down-arrow, QComboBox#versionSelector::down-arrow { image: none; width: 0px; height: 0px; }
 
 /* ---------- 问答区 ---------- */
-#chatScroll { background: @raised; border: none; border-radius: 10px; }
+#chatScroll, #chatWelcomeScroll, #chatWelcomePage { background: @surface; border: none; }
 #chatFeed, #chatRow, #evidenceGroup, #systemReplyGroup { background: transparent; }
 #chatBubbleUser { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 @accent, stop:1 @accent); border-radius: 12px; }
 #chatBubbleUserText { background: transparent; color: @on_accent; }
@@ -119,23 +119,31 @@ QComboBox#analysisModeSelector::down-arrow, QComboBox#versionSelector::down-arro
 #chatBubbleAssistantText { background: transparent; color: @text; }
 #chatBubbleAssistant[noticeTone="warning"] { border-color: @warning; }
 #chatBubbleAssistant[noticeTone="error"] { border-color: @error; }
-#chatWelcomeCard { background: @surface; border: 1px solid @border; border-radius: 12px; }
-#chatWelcomeIcon { background: @hover; border: 1px solid @border; border-radius: 20px; padding: 7px; }
+QPushButton#chatSessionButton { background: transparent; border: none; border-radius: 7px; padding: 0; }
+QPushButton#chatSessionButton:hover, QPushButton#chatSessionButton:pressed { background: @hover; }
+QPushButton#chatSessionButton:disabled { background: transparent; }
+QPushButton#chatSessionButton::menu-indicator { image: none; width: 0px; }
+#questionComposer { background: @editor; border: 1px solid @border; border-radius: 10px; }
+QPlainTextEdit#questionInput { background: transparent; border: none; padding: 8px 8px 4px; }
+#chatModelLabel { background: transparent; color: @muted; }
+#chatWelcomeCard, #chatUserMessage { background: transparent; border: none; }
+#chatWelcomeIcon { background: @hover; border: 1px solid @border; border-radius: 23px; }
 #chatWelcomeTitle { color: @text; font-size: 16px; font-weight: 700; }
 #chatWelcomeItem { color: @muted; padding: 1px 0; }
-#chatExampleButton { background: @raised; color: @accent_hover; border: 1px solid @border; border-radius: 8px; padding: 7px 8px; font-weight: 500; }
-#chatExampleButton:hover { background: @hover; border-color: @accent; }
 #chatSystemNote { background: transparent; color: @muted; }
 #chatSystemNoteError { background: transparent; color: @error; }
-/* 提问悬停信息：时间与复制按钮位于气泡内部，保持与提问同色系。 */
 #chatUserMeta { background: transparent; }
-#chatUserTime { background: transparent; color: @on_accent; font-size: 11px; }
-#chatCopyButton { background: transparent; color: @on_accent; border: 1px solid rgba(255, 255, 255, 0.45); border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 500; }
-#chatCopyButton:hover { background: rgba(255, 255, 255, 0.18); border-color: rgba(255, 255, 255, 0.7); }
+#chatUserTime { background: transparent; color: @muted; font-size: 11px; }
+QPushButton#chatUserAction { background: transparent; border: none; border-radius: 5px; padding: 0; }
+QPushButton#chatUserAction:hover { background: @hover; }
 /* 问答主按钮：生成期间在原位置切换为“停止回答”，失败或结束后恢复主色。 */
 QPushButton#chatAskButton[role="stop"] { background: @raised; color: @error; border: 1px solid @error; }
 QPushButton#chatAskButton[role="stop"]:hover { background: @hover; }
 QPushButton#chatAskButton[role="stop"]:disabled { background: @raised; color: @muted; border-color: @border; }
+#answerStatisticsCard { background: @raised; border: 1px solid @border; border-radius: 9px; }
+#answerStatsHeading { color: @muted; font-weight: 600; }
+#answerStatsValue { color: @text; font-weight: 600; }
+#answerStatsDivider { background: @border; border: none; }
 #chatAnalysisNote { background: @raised; color: @muted; border-radius: 7px; padding: 6px 8px; }
 #reliabilityCard { background: @raised; border: 1px solid @hover; border-radius: 12px; }
 #coverageItem { background: @surface; border: 1px solid @hover; border-radius: 8px; }

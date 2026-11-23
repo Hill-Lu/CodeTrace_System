@@ -21,3 +21,27 @@ dist/
 release-output/
 *.private.key
 *.pem
+
+# 本地部署、说明、验证与截图
+/deploy/
+/website/
+/docs/
+/tests/
+/.screenshots/
+
+# 保留构建、启动和签名更新功能所需的工具源码
+/tools/*
+!/tools/build_windows.py
+!/tools/launcher.py
+!/tools/updater.py
+!/tools/release.py
+
+# 保留安装器输入与程序图标，打包产物不跟踪
+/packaging/*
+!/packaging/build.ps1
+!/packaging/requirements-build.lock
+!/packaging/CodeTrace_System.iss
+!/packaging/ChineseSimplified.isl
+!/packaging/assets/
+/packaging/assets/*
+!/packaging/assets/CodeTrace_System.ico

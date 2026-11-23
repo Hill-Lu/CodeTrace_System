@@ -878,8 +878,11 @@ class CodeLensWindow(QMainWindow):
     def _build_chat_panel(self) -> QWidget:
         # 问答区由独立组件实现：气泡消息、Markdown 回答和可点击证据卡片。
         self.chat_panel = ChatPanel()
+        self.chat_panel.set_chat_model(self.model_settings.value("chat/model", "").strip())
         self.chat_panel.ask_requested.connect(self.ask_question)
         self.chat_panel.clear_requested.connect(self.clear_chat)
+        self.chat_panel.new_conversation_requested.connect(self._on_new_conversation)
+        self.chat_panel.message_delete_requested.connect(self._delete_chat_question)
         self.chat_panel.evidence_activated.connect(self.on_evidence_activated)
         self.chat_panel.reset_hint("", project_ready=False)
         return self.chat_panel
@@ -1620,6 +1623,7 @@ class CodeLensWindow(QMainWindow):
         self.vector_status_label.setText("向量：已完成" if index and Path(index["index_path"]).is_file() else "向量：未生成")
 
     def _settings_saved(self, _values: dict) -> None:
+        self.chat_panel.set_chat_model(self.model_settings.value("chat/model", "").strip())
         self.refresh_vector_status()
         self.statusBar().showMessage("模型与 API 配置已保存")
 
@@ -2103,17 +2107,20 @@ class CodeLensWindow(QMainWindow):
         level = "不适用" if no_code_evidence else reliability["level"] if reliability else "待核验"
         reason = ("未使用代码证据，回答不进行源码可靠度评分" if no_code_evidence else
                   "回答可靠度反映源码证据支持程度" if reliability else "核验未完成，不显示可靠度")
+        question_message_id = str(uuid4())
         try:
             self.repository.save_completed_answer(
                 conversation_id, self.current_project_id, payload["question"], payload["answer"],
                 payload["evidence"], reliability["score"] if reliability else None,
                 level, reason, now, payload, version_id=self.current_version_id,
+                question_message_id=question_message_id,
             )
         except Exception as exc:
             self.chat_panel.fail_stream(f"回答已生成，但保存失败（{type(exc).__name__}），请重新提问")
             self.statusBar().showMessage("回答保存失败，未写入问答记录")
             return
         self.current_conversation_id = conversation_id
+        self.chat_panel.mark_question_saved(now, question_message_id)
         # 新会话或追加问答都会改变会话列表的活跃时间与摘要。
         self._refresh_conversation_menu()
         self._show_search_results(
@@ -2122,39 +2129,13 @@ class CodeLensWindow(QMainWindow):
         )
         evidence_mode = payload.get("evidence_mode", "normal")
         candidate_count = len(payload.get("rows", []))
-        stats = payload.get("retrieval_stats", {})
-        if payload.get("ai_available"):
-            analysis_note = (
-                f"项目代码块 {stats.get('total_chunks', 0):,} · "
-                f"向量初选 {stats.get('vector_initial', 0)} · 精确匹配 {stats.get('exact_matches', 0)} · "
-                f"关系补充 {stats.get('relation_added', 0)} · 去重后 {candidate_count} · "
-                f"详细评估 {payload.get('assessment_stats', {}).get('evaluated', 0)} · "
-                f"评估失败 {payload.get('assessment_stats', {}).get('failed', 0)} · "
-                f"最终引用 {payload.get('displayed_count', 0)}。"
-            )
-        else:
-            analysis_note = "证据评估不可用，按向量相关性选择代码；不计算回答可靠度。"
-        if payload.get("assessment_stats", {}).get("calibration_fallback"):
-            analysis_note += " 校准未完成，已沿用多维评分排序。"
-        metrics = payload.get("chat_metrics") or {}
-        if metrics:
-            usage_note = (f"模型请求 {metrics.get('requests', 0)} 次 · "
-                          f"输入 {metrics.get('input_chars', 0):,} 字符 · "
-                          f"输出 {metrics.get('output_chars', 0):,} 字符 · "
-                          f"请求耗时合计 {metrics.get('elapsed_ms', 0.0) / 1000:.1f} 秒")
-            if metrics.get("prompt_tokens") is not None:
-                usage_note += (f" · API 用量 {metrics['prompt_tokens']:,} 输入 token / "
-                               f"{metrics.get('completion_tokens') or 0:,} 输出 token")
-            analysis_note += " " + usage_note + "。"
-        if no_code_evidence:
-            analysis_note = (f"本次检索 {candidate_count} 个候选代码块，未选出相关证据。"
-                             if candidate_count else "本次没有检索到代码证据。")
-            self.chat_panel.finish_stream(payload["answer"], None, "", None, analysis_note)
-        elif evidence_mode == "low_confidence":
-            analysis_note += " 候选代码与当前问题关联度较低，因此未显示代码引用。"
-            self.chat_panel.finish_stream(payload["answer"], None, "", None, analysis_note)
-        else:
-            self.chat_panel.finish_stream(payload["answer"], None, "", None, analysis_note)
+        note = ("候选代码与当前问题关联度较低，本次未显示代码引用。"
+                if evidence_mode == "low_confidence" else "")
+        self.chat_panel.finish_stream(
+            payload["answer"], None, "", None, note,
+            reliability={"level": level, "reason": reason,
+                         "score": reliability["score"] if reliability else None},
+        )
         rows_by_chunk = {row["chunk_id"]: dict(row) for row in payload["rows"]}
         items = []
         for item in payload["evidence"]:
@@ -2164,6 +2145,7 @@ class CodeLensWindow(QMainWindow):
         self.chat_panel.add_reliability(reliability, payload.get("retrieval_stats", {}),
                                         payload.get("score_mode", "unverified"), items)
         self.chat_panel.add_evidence(items)
+        self.chat_panel.add_answer_statistics(payload)
         self.chat_panel.scroll_to_bottom()
         if no_code_evidence:
             self.statusBar().showMessage("对话已完成并保存 · 代码证据相关性低，未附加代码引用")
@@ -2231,13 +2213,50 @@ class CodeLensWindow(QMainWindow):
             QMessageBox.information(self, "历史问答为空", "这条会话没有可显示的消息，可能已被清理。")
             self._refresh_conversation_menu()
 
-    def _start_new_conversation(self, message: str = "") -> None:
+    def _start_new_conversation(self) -> None:
         """开始一段新会话；已经保存的会话保留在历史入口里。"""
         self.current_conversation_id = None
-        self.chat_panel.reset_hint(
-            message or "对话已清空。提问后将基于检索到的代码块生成带引用的回答。",
-            project_ready=bool(self.current_version_id))
+        self.chat_panel.reset_hint("", project_ready=bool(self.current_version_id))
         self._refresh_conversation_menu()
+
+    def _on_new_conversation(self) -> None:
+        if not self.tasks.available:
+            return
+        self.chat_panel.clear_question()
+        self._start_new_conversation()
+        self.chat_panel.input.setFocus()
+
+    def _delete_chat_question(self, bubble) -> None:
+        if not self.tasks.available or bubble.readonly or not self.chat_panel.contains_question(bubble):
+            return
+        conversation_id = self.current_conversation_id
+        project_id, version_id = self.current_project_id, self.current_version_id
+        saved = bool(bubble.message_id)
+        if saved and not (conversation_id and project_id and version_id):
+            return
+        description = ("删除这条提问、对应回答及其引用和评估记录？此操作无法恢复。"
+                       if saved else "从当前界面删除这条未保存的提问及其回复？")
+        reply = QMessageBox.question(self, "删除提问", description,
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                     QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        if (not self.tasks.available or not self.chat_panel.contains_question(bubble)
+                or (conversation_id, project_id, version_id) !=
+                (self.current_conversation_id, self.current_project_id, self.current_version_id)):
+            return
+        if saved:
+            try:
+                empty = self.repository.delete_question_turn(
+                    conversation_id, project_id, version_id, bubble.message_id)
+            except Exception as exc:
+                QMessageBox.warning(self, "删除提问失败", f"未删除任何消息。\n{exc}")
+                return
+            if empty:
+                self.current_conversation_id = None
+        self.chat_panel.remove_question(bubble)
+        self._refresh_conversation_menu()
+        self.statusBar().showMessage("已删除提问")
 
     def _ensure_conversation(self) -> None:
         if self.current_conversation_id or not self.current_project_id:
@@ -2264,13 +2283,13 @@ class CodeLensWindow(QMainWindow):
             return
         conversation_id = self.current_conversation_id
         if not conversation_id:
-            self._start_new_conversation("对话已清空。当前没有已保存的会话需要删除。")
+            self._start_new_conversation()
             self.statusBar().showMessage("对话已清空")
             return
         owner = self.repository.conversation_owner(conversation_id)
         if owner is None:
             # 会话已不存在（例如被其他方式清理）：只刷新界面，不触碰其他历史。
-            self._start_new_conversation("对话已清空。原会话记录已不存在。")
+            self._start_new_conversation()
             self.statusBar().showMessage("原会话已不存在，已刷新对话区")
             return
         if (owner.get("project_id") != self.current_project_id
@@ -2304,9 +2323,7 @@ class CodeLensWindow(QMainWindow):
                 f"删除未完成，数据库已回滚，原会话保持不变。\n{type(exc).__name__}: {exc}")
             self.statusBar().showMessage("清空对话失败，数据保持不变")
             return
-        self._start_new_conversation(
-            f"对话已清空：已删除当前会话的 {counts.get('messages', 0)} 条消息、"
-            f"{counts.get('evidences', 0)} 条引用及相关评分与评估记录。其他会话仍然保留。")
+        self._start_new_conversation()
         self.statusBar().showMessage(
             f"已清空当前会话：删除 {counts.get('messages', 0)} 条消息、"
             f"{counts.get('evidences', 0)} 条引用；其他会话未受影响")

@@ -87,6 +87,12 @@ def _pixmap(name: str, color: str, size: int) -> QPixmap:
         painter.drawEllipse(point(9, 12), 1.1 * scale, 1.1 * scale)
         painter.drawEllipse(point(15, 12), 1.1 * scale, 1.1 * scale)
         painter.drawLine(point(9, 16), point(15, 16))
+    elif name == "copy":
+        painter.drawRoundedRect(_rect(painter, 9, 9, 11, 11, scale), scale, scale)
+        painter.drawPolyline([point(6, 16), point(4, 16), point(4, 4), point(16, 4), point(16, 6)])
+    elif name == "plus":
+        painter.drawLine(point(5, 12), point(19, 12))
+        painter.drawLine(point(12, 5), point(12, 19))
     elif name == "trash":
         painter.drawLine(point(3.5, 6.5), point(20.5, 6.5))
         painter.drawPolyline([point(9, 6.5), point(9, 4), point(15, 4), point(15, 6.5)])

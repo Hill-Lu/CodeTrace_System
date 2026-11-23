@@ -1,15 +1,15 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.2"
+  #define AppVersion "1.1.2"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\release-output\install"
 #endif
 [Setup]
 AppId={{53C7993C-ED7B-48DD-B901-71E8BF5BC388}
-AppName=CodeTrace System
+AppName=CodeTrace
 AppVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\CodeTrace_System
-DefaultGroupName=CodeTrace System
+DefaultGroupName=CodeTrace
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -28,19 +28,28 @@ OutputBaseFilename=CodeTrace_System-{#AppVersion}-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=assets\CodeTrace_System.ico
 [Languages]
 Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式"
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "codetrace-install.marker"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\CodeTrace_System.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\CodeTraceUpdater.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\current.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\versions\{#AppVersion}\*"; DestDir: "{app}\versions\{#AppVersion}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\codetrace-install.marker"; DestDir: "{app}"; Flags: uninsneveruninstall
+[InstallDelete]
+Type: files; Name: "{autodesktop}\CodeTrace System.lnk"
+Type: files; Name: "{userprograms}\CodeTrace System\CodeTrace System.lnk"
+Type: files; Name: "{userprograms}\CodeTrace System\卸载 CodeTrace System.lnk"
+Type: dirifempty; Name: "{userprograms}\CodeTrace System"
 [Icons]
-Name: "{autodesktop}\CodeTrace System"; Filename: "{app}\CodeTrace_System.exe"; IconFilename: "{app}\CodeTrace_System.exe"; Tasks: desktopicon
-Name: "{userprograms}\CodeTrace System\CodeTrace System"; Filename: "{app}\CodeTrace_System.exe"
-Name: "{userprograms}\CodeTrace System\卸载 CodeTrace System"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\CodeTrace"; Filename: "{app}\CodeTrace_System.exe"; IconFilename: "{app}\CodeTrace_System.exe"; Tasks: desktopicon; AppUserModelID: "CodeTrace.Desktop"
+Name: "{userprograms}\CodeTrace\CodeTrace"; Filename: "{app}\CodeTrace_System.exe"; AppUserModelID: "CodeTrace.Desktop"
+Name: "{userprograms}\CodeTrace\卸载 CodeTrace"; Filename: "{uninstallexe}"
 [Run]
-Filename: "{app}\CodeTrace_System.exe"; Description: "启动 CodeTrace System"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\CodeTrace_System.exe"; Description: "启动 CodeTrace"; Flags: nowait postinstall skipifsilent
 [Code]
 var DeleteData: Boolean;
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -66,14 +75,14 @@ var Dialog: TSetupForm; DataOption: TNewCheckBox; Details: TNewStaticText;
 begin
   Result := not CheckForMutexes('CodeTraceSystem.Running');
   if not Result then begin
-    MsgBox('请正常关闭 CodeTrace System 及正在运行的任务后再卸载。', mbError, MB_OK);
+    MsgBox('请正常关闭 CodeTrace 及正在运行的任务后再卸载。', mbError, MB_OK);
     exit;
   end;
   DeleteData := False;
   if UninstallSilent then exit;
   Dialog := CreateCustomForm(ScaleX(520), ScaleY(170), False, False);
   try
-    Dialog.Caption := '卸载 CodeTrace System';
+    Dialog.Caption := '卸载 CodeTrace';
     Dialog.ClientWidth := ScaleX(520);
     Dialog.ClientHeight := ScaleY(170);
     Details := TNewStaticText.Create(Dialog);

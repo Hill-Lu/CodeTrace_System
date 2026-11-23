@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Signal, QEvent
+from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QPoint
 from PySide6.QtGui import QColor, QCursor, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,12 +22,15 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QStackedWidget,
     QSizePolicy,
     QTextBrowser,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
+from .answer_statistics import AnswerStatisticsCard
 from .icons import icon
 from .combo_box import RoundedComboBox
 from .theme import ACCENT, current_colors, set_tone
@@ -82,6 +85,73 @@ class _EvidenceToggle(QPushButton):
         super().resizeEvent(event)
         self.setText(self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight,
                                                    max(1, self.width() - 32)))
+
+
+class _SessionButton(QPushButton):
+    """Show a tooltip even when a session icon is hovered in an inactive window."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.setToolTip(name)
+        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips)
+        self._tooltip_timer = QTimer(self)
+        self._tooltip_timer.setSingleShot(True)
+        self._tooltip_timer.setInterval(400)
+        self._tooltip_timer.timeout.connect(self._show_tip)
+
+    def _show_tip(self) -> None:
+        menu = self.menu()
+        if self.isVisible() and (menu is None or not menu.isVisible()):
+            QToolTip.showText(self.mapToGlobal(QPoint(0, self.height() + 4)),
+                              self.toolTip(), self, self.rect())
+
+    def enterEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        super().enterEvent(event)
+        self._tooltip_timer.start()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self._cancel_tip()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self._cancel_tip()
+        super().mousePressEvent(event)
+
+    def _cancel_tip(self) -> None:
+        self._tooltip_timer.stop()
+        if QToolTip.text() == self.toolTip():
+            QToolTip.hideText()
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.ToolTip:
+            return True  # The hover timer owns the tooltip.
+        return super().event(event)
+
+
+class _ChatModelLabel(QLabel):
+    """显示模型名，按输入区剩余宽度截断。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("chatModelLabel")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.set_model("")
+
+    def set_model(self, name: str) -> None:
+        self._model_text = f"模型：{name}" if name else "未配置模型"
+        self.setToolTip(self._model_text)
+        self.setAccessibleName(self._model_text)
+        self._update_text()
+
+    def _update_text(self) -> None:
+        self.setText(self.fontMetrics().elidedText(self._model_text, Qt.TextElideMode.ElideRight,
+                                                  self.contentsRect().width()))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        super().resizeEvent(event)
+        self._update_text()
 
 
 class _MarkdownView(QTextBrowser):
@@ -157,100 +227,99 @@ class _QuestionInput(QPlainTextEdit):
 
 
 class UserBubble(QFrame):
-    """提问气泡，右对齐、蓝底白字；悬停时在提问下方显示时间和复制按钮。"""
+    """用户消息及气泡下方的操作栏。"""
 
-    def __init__(self, text: str, created_at: Any = None, parent: QWidget | None = None) -> None:
+    delete_requested = Signal(object)
+
+    def __init__(self, text: str, created_at: Any = None, parent: QWidget | None = None,
+                 *, message_id: str | None = None, readonly: bool = False) -> None:
         super().__init__(parent)
-        self.setObjectName("chatBubbleUser")
+        self.setObjectName("chatUserMessage")
         self._text = text
+        self.message_id = message_id
+        self.readonly = readonly
         self.created_at = created_at or datetime.now().astimezone().isoformat()
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 9, 12, 9)
-        layout.setSpacing(2)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(3)
+        self.bubble = QFrame()
+        self.bubble.setObjectName("chatBubbleUser")
+        body = QVBoxLayout(self.bubble)
+        body.setContentsMargins(12, 9, 12, 9)
         self.label = QLabel(text)
         self.label.setObjectName("chatBubbleUserText")
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
         self.label.setWordWrap(True)
         self.label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(self.label)
+        body.addWidget(self.label)
+        layout.addWidget(self.bubble, 0, Qt.AlignmentFlag.AlignRight)
 
-        # 悬停信息默认隐藏，鼠标离开气泡后自动收起，不占用正常阅读空间。
         self.meta = QWidget()
         self.meta.setObjectName("chatUserMeta")
-        meta_layout = QHBoxLayout(self.meta)
-        meta_layout.setContentsMargins(0, 0, 0, 0)
-        meta_layout.setSpacing(6)
+        policy = self.meta.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.meta.setSizePolicy(policy)
+        actions = QHBoxLayout(self.meta)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(5)
         self.time_label = QLabel(format_question_time(self.created_at))
         self.time_label.setObjectName("chatUserTime")
         self.time_label.setToolTip("提问发送时间（本地时间）")
-        meta_layout.addWidget(self.time_label)
-        meta_layout.addStretch(1)
-        self.copy_button = QPushButton("复制")
-        self.copy_button.setObjectName("chatCopyButton")
-        self.copy_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.copy_button.setToolTip("复制这条提问的原文")
-        self.copy_button.setAccessibleName("复制提问")
-        self.copy_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        actions.addWidget(self.time_label)
+        self.copy_button = self._action("copy", "复制提问")
         self.copy_button.clicked.connect(self.copy_text)
-        meta_layout.addWidget(self.copy_button)
+        actions.addWidget(self.copy_button)
+        self.delete_button = self._action("trash", "删除提问")
+        self.delete_button.clicked.connect(lambda: self.delete_requested.emit(self))
+        self.delete_button.setVisible(not readonly)
+        actions.addWidget(self.delete_button)
+        layout.addWidget(self.meta, 0, Qt.AlignmentFlag.AlignRight)
         self.meta.hide()
-        layout.addWidget(self.meta)
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.timeout.connect(self._hide_meta_if_outside)
+        self.bubble.installEventFilter(self)
         self.meta.installEventFilter(self)
 
+    def _action(self, name: str, label: str) -> QPushButton:
+        button = QPushButton()
+        button.setObjectName("chatUserAction")
+        button.setProperty("chatActionIcon", name)
+        button.setFixedSize(23, 23)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setToolTip(label)
+        button.setAccessibleName(label)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.setIcon(icon(name, current_colors()["muted"], 15))
+        return button
+
+    def refresh_theme(self) -> None:
+        for button in (self.copy_button, self.delete_button):
+            button.setIcon(icon(button.property("chatActionIcon"), current_colors()["muted"], 15))
+
     def preferred_width(self, maximum: int) -> int:
-        """短消息贴合文字，长消息达到上限后换行；宽度至少容纳悬停信息。"""
         metrics = self.label.fontMetrics()
-        lines = self.label.text().splitlines() or [""]
-        text_width = max(metrics.horizontalAdvance(line.expandtabs(4)) for line in lines)
-        margins = self.layout().contentsMargins()
-        meta_width = self.meta.sizeHint().width()
-        natural = max(text_width, meta_width) + margins.left() + margins.right() + 2
-        return max(48, min(maximum, natural))
-
-    def enterEvent(self, event) -> None:  # noqa: N802 - Qt API name
-        self.meta.show()
-        self.updateGeometry()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt API name
-        # 子控件（复制按钮）也在气泡范围内，留一点时间让鼠标移入再判断。
-        QTimer.singleShot(160, self._hide_meta_if_outside)
-        super().leaveEvent(event)
+        lines = self._text.splitlines() or [""]
+        width = max(metrics.horizontalAdvance(line.expandtabs(4)) for line in lines)
+        margins = self.bubble.layout().contentsMargins()
+        return max(48, min(maximum, width + margins.left() + margins.right() + 2))
 
     def eventFilter(self, watched, event):
-        if watched is self.meta:
+        if watched in (self.bubble, self.meta):
             if event.type() == QEvent.Type.Enter:
+                self._hover_timer.stop()
                 self.meta.show()
             elif event.type() == QEvent.Type.Leave:
-                QTimer.singleShot(160, self._hide_meta_if_outside)
+                self._hover_timer.start(160)
         return super().eventFilter(watched, event)
 
     def _hide_meta_if_outside(self) -> None:
-        try:
-            if self._cursor_inside():
-                return
+        if not any(widget.rect().contains(widget.mapFromGlobal(QCursor.pos()))
+                   for widget in (self.bubble, self.meta)):
             self.meta.hide()
-            self.updateGeometry()
-        except RuntimeError:
-            # 气泡可能在 160ms 内随清空对话一起销毁，迟到定时器直接忽略。
-            return
-
-    def _cursor_inside(self) -> bool:
-        try:
-            return self.rect().contains(self.mapFromGlobal(QCursor.pos()))
-        except RuntimeError:
-            return False
 
     def copy_text(self) -> None:
-        """复制提问原文，并短暂显示复制结果。"""
         QApplication.clipboard().setText(self._text)
-        self.copy_button.setText("已复制")
-        QTimer.singleShot(1200, self._reset_copy_button)
-
-    def _reset_copy_button(self) -> None:
-        try:
-            self.copy_button.setText("复制")
-        except RuntimeError:
-            return
 
 
 class AssistantBubble(QFrame):
@@ -388,7 +457,6 @@ class SystemNote(QLabel):
 class WelcomeCard(QFrame):
     """无对话时展示的紧凑功能欢迎卡。"""
 
-    example_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None, *, project_ready: bool = True,
                  message: str = "") -> None:
@@ -397,14 +465,16 @@ class WelcomeCard(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 22, 18, 18)
         layout.setSpacing(9)
-        icon_label = QLabel()
-        icon_label.setObjectName("chatWelcomeIcon")
-        icon_label.setPixmap(icon("robot", ACCENT, 28).pixmap(28, 28))
-        icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(icon_label, 0, Qt.AlignmentFlag.AlignHCenter)
-        title = QLabel("你好，我可以帮你理解这个项目" if project_ready else "准备好后，开始理解代码")
+        self.avatar = QLabel()
+        self.avatar.setObjectName("chatWelcomeIcon")
+        self.avatar.setFixedSize(46, 46)
+        self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.refresh_theme()
+        layout.addWidget(self.avatar, 0, Qt.AlignmentFlag.AlignHCenter)
+        title = QLabel("你好，我可以帮你理解代码" if project_ready else "准备好后，开始理解代码")
         title.setWordWrap(True)
         title.setObjectName("chatWelcomeTitle")
+        title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title)
         intro = QLabel(message or ("检索代码结构、分析调用关系，并用可追溯证据回答问题。" if project_ready
@@ -416,20 +486,21 @@ class WelcomeCard(QFrame):
         items = (("代码检索与调用链分析", "Bug 定位与实现逻辑解释", "引用证据与源码定位") if project_ready
                  else ("1  导入项目，浏览源码", "2  配置模型，生成向量", "3  提问，并查看引用证据"))
         for text in items:
-            item = QLabel(f"✓  {text}" if project_ready else text)
+            item = QLabel(text)
             item.setObjectName("chatWelcomeItem")
             item.setWordWrap(True)
-            layout.addWidget(item)
-        if not project_ready:
-            return
-        examples = QHBoxLayout()
-        examples.setSpacing(6)
-        for question in ("这个项目的用户登录流程在哪里？", "这里的核心调用链是什么？"):
-            button = QPushButton(question)
-            button.setObjectName("chatExampleButton")
-            button.clicked.connect(lambda _checked=False, value=question: self.example_requested.emit(value))
-            examples.addWidget(button)
-        layout.addLayout(examples)
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            if project_ready:
+                marker = QLabel()
+                marker.setProperty("themeIcon", "check")
+                marker.setPixmap(icon("check", current_colors()["accent"], 15).pixmap(15, 15))
+                row.addWidget(marker, 0, Qt.AlignmentFlag.AlignTop)
+            row.addWidget(item, 1)
+            layout.addLayout(row)
+
+    def refresh_theme(self) -> None:
+        self.avatar.setPixmap(icon("robot", current_colors()["accent"], 28).pixmap(28, 28))
 
 
 class EvidenceCard(QFrame):
@@ -544,9 +615,10 @@ class ChatPanel(QWidget):
 
     ask_requested = Signal()
     clear_requested = Signal()
+    new_conversation_requested = Signal()
+    message_delete_requested = Signal(object)
     stop_requested = Signal()
     evidence_activated = Signal(dict)
-    example_requested = Signal(str)
     conversation_activated = Signal(str, bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -559,6 +631,9 @@ class ChatPanel(QWidget):
         self._sized_widgets: list[QWidget] = []
         self._busy_row: QWidget | None = None
         self._welcome: WelcomeCard | None = None
+        self._active_turn: UserBubble | None = None
+        self._project_ready = False
+        self._actions_busy = False
         self._follow_latest = True
         self._scroll_request_pending = False
         self._setting_scroll = False
@@ -588,23 +663,18 @@ class ChatPanel(QWidget):
         header.addWidget(title)
         hint = QLabel("回答只依据当前版本检索到的代码块")
         hint.setObjectName("mutedLabel")
-        header.addWidget(hint)
+        hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        header.addWidget(hint, 1)
         self._header_hint = hint
-        header.addStretch()
-        # 会话入口放在标题行，切换项目或版本后由 set_conversations 刷新。
-        self.history_button = QPushButton("历史会话")
-        self.history_button.setObjectName("ghostButton")
-        self.history_button.setIcon(icon("history", "#46566E", 15))
-        self.history_button.setToolTip("查看当前项目当前版本保存的历史问答")
+        self.history_button = self._session_button("history", "历史会话")
         self.history_button.setMenu(QMenu(self.history_button))
-        self.history_button.setEnabled(False)
-        self._history_available = False
-        header.addWidget(self.history_button)
-        self.clear_button = QPushButton("清空对话")
-        self.clear_button.setObjectName("ghostButton")
-        self.clear_button.setIcon(icon("trash", "#46566E", 15))
-        self.clear_button.clicked.connect(lambda: self.clear_requested.emit())
-        header.addWidget(self.clear_button)
+        self.clear_button = self._session_button("trash", "清空对话")
+        self.clear_button.clicked.connect(self.clear_requested.emit)
+        self.new_button = self._session_button("plus", "新建会话")
+        self.new_button.clicked.connect(self.new_conversation_requested.emit)
+        for button in (self.history_button, self.clear_button, self.new_button):
+            header.addWidget(button)
+        self.set_conversations([], None)
         root.addLayout(header)
 
         self.scroll = QScrollArea()
@@ -624,20 +694,41 @@ class ChatPanel(QWidget):
         self.feed_layout.setSpacing(9)
         self.feed_layout.addStretch(1)
         self.scroll.setWidget(self.feed)
-        root.addWidget(self.scroll, 1)
+        self.messages = QStackedWidget()
+        self.messages.addWidget(self.scroll)
+        self.welcome_scroll = QScrollArea()
+        self.welcome_scroll.setObjectName("chatWelcomeScroll")
+        self.welcome_scroll.setWidgetResizable(True)
+        self.welcome_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.welcome_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        welcome_page = QWidget()
+        welcome_page.setObjectName("chatWelcomePage")
+        self.welcome_layout = QVBoxLayout(welcome_page)
+        self.welcome_layout.setContentsMargins(12, 8, 12, 8)
+        self.welcome_layout.addStretch()
+        self.welcome_layout.addStretch()
+        self.welcome_scroll.setWidget(welcome_page)
+        self.welcome_scroll.viewport().installEventFilter(self)
+        self.messages.addWidget(self.welcome_scroll)
+        root.addWidget(self.messages, 1)
 
+        self.composer = QFrame()
+        self.composer.setObjectName("questionComposer")
+        composer_layout = QVBoxLayout(self.composer)
+        composer_layout.setContentsMargins(5, 3, 6, 6)
+        composer_layout.setSpacing(2)
         self.input = _QuestionInput()
         self.input.setObjectName("questionInput")
         self.input.setPlaceholderText("例如：这个项目的用户登录流程在哪里实现？")
-        self.input.setFixedHeight(96)
+        self.input.setFixedHeight(88)
         self.input.submitted.connect(lambda: self.ask_requested.emit())
-        root.addWidget(self.input)
+        composer_layout.addWidget(self.input)
 
         actions = QHBoxLayout()
-        shortcut_hint = QLabel("Enter 提问\nCtrl+Enter 换行")
-        shortcut_hint.setObjectName("mutedLabel")
-        actions.addWidget(shortcut_hint)
-        actions.addStretch()
+        actions.setContentsMargins(5, 0, 0, 0)
+        actions.setSpacing(6)
+        self.model_label = _ChatModelLabel()
+        actions.addWidget(self.model_label, 1)
         self.mode_selector = RoundedComboBox()
         self.mode_selector.setObjectName("analysisModeSelector")
         self.mode_selector.addItem("标准分析", "standard")
@@ -652,7 +743,26 @@ class ChatPanel(QWidget):
         self.ask_button.setToolTip("检索当前版本代码并生成带引用的回答")
         self.ask_button.clicked.connect(self._on_ask_clicked)
         actions.addWidget(self.ask_button)
-        root.addLayout(actions)
+        composer_layout.addLayout(actions)
+        root.addWidget(self.composer)
+
+    @staticmethod
+    def _session_button(symbol: str, name: str) -> QPushButton:
+        button = _SessionButton(name)
+        button.setObjectName("chatSessionButton")
+        button.setFixedSize(32, 32)
+        button.setAccessibleName(name)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setProperty("sessionIcon", symbol)
+        button.setIcon(icon(symbol, current_colors()["muted"], 16))
+        return button
+
+    def refresh_theme(self) -> None:
+        for button in (self.history_button, self.clear_button, self.new_button):
+            button.setIcon(icon(button.property("sessionIcon"), current_colors()["muted"], 16))
+
+    def set_chat_model(self, name: str) -> None:
+        self.model_label.set_model(name)
 
     # ---------------------------------------------------------------- 输入区
 
@@ -806,9 +916,13 @@ class ChatPanel(QWidget):
             self.ask_button.setToolTip("检索当前版本代码并生成带引用的回答")
             self._set_ask_role("ask")
             self.ask_button.setEnabled(not busy)
+        self._actions_busy = busy
         self.clear_button.setEnabled(not busy)
-        # 任务期间禁止切换会话，避免打乱正在生成的回答；没有历史时保持禁用。
-        self.history_button.setEnabled(not busy and self._history_available)
+        self.new_button.setEnabled(not busy)
+        for widget in self._sized_widgets:
+            if isinstance(widget, UserBubble):
+                widget.delete_button.setEnabled(not busy)
+        self.history_button.setEnabled(not busy)
         self.input.setReadOnly(busy)
         if answering and not was_answering:
             if self._busy_row is None:
@@ -858,16 +972,18 @@ class ChatPanel(QWidget):
             self._scroll_to_bottom()
 
     def finish_stream(self, text: str, level: str | None, reason: str, score: float | None,
-                      analysis_note: str = "") -> None:
+                      analysis_note: str = "", *, reliability: dict | None = None) -> None:
         self._stream_timer.stop()
         # 结束后追加评分和证据只更新内容，保留用户当前阅读位置。
         self._follow_latest = False
         if self._stream_bubble is None:
-            self.add_assistant(text, level, reason, score, analysis_note)
+            self.add_assistant(text, level, reason, score, analysis_note, reliability)
         else:
             self._stream_bubble.body.set_markdown(text)
             if level:
                 self._stream_bubble.set_level(level, reason, score)
+            if reliability:
+                self._stream_bubble.set_reliability(reliability["level"], reliability["reason"], reliability["score"])
             if analysis_note:
                 self._stream_bubble.set_analysis_note(analysis_note)
             self._stream_label.hide()
@@ -905,9 +1021,22 @@ class ChatPanel(QWidget):
 
     def reset_hint(self, text: str, *, project_ready: bool = True) -> None:
         self._clear_feed()
+        self._project_ready = project_ready
+        if self._welcome is not None:
+            self.welcome_layout.removeWidget(self._welcome)
+            self._welcome.hide()
+            self._welcome.deleteLater()
         self._welcome = WelcomeCard(project_ready=project_ready, message=text)
-        self._welcome.example_requested.connect(self._set_example_question)
-        self._add_row(self._welcome, None)
+        self.welcome_layout.insertWidget(1, self._welcome, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.messages.setCurrentWidget(self.welcome_scroll)
+        self._fit_welcome()
+
+    def _fit_welcome(self) -> None:
+        if self._welcome is None:
+            return
+        margins = self.welcome_layout.contentsMargins()
+        available = self.welcome_scroll.viewport().width() - margins.left() - margins.right()
+        self._welcome.setFixedWidth(max(1, min(390, available)))
 
     @staticmethod
     def _conversation_label(entry: dict, current: bool) -> str:
@@ -940,8 +1069,7 @@ class ChatPanel(QWidget):
                 menu.addAction(
                     self._conversation_label(entry, False),
                     lambda _checked=False, value=conversation_id: self.conversation_activated.emit(value, True))
-        self._history_available = bool(conversations or unlinked)
-        self.history_button.setEnabled(self._history_available)
+        self.history_button.setEnabled(not self._actions_busy)
 
     @staticmethod
     def _history_evidence_items(evidences: list[dict]) -> list[dict]:
@@ -973,6 +1101,7 @@ class ChatPanel(QWidget):
     def replay(self, messages: list[dict], *, unlinked: bool = False) -> None:
         """回放历史消息；先清空当前内容，避免上一项目的回答残留。"""
         self._clear_feed()
+        self._project_ready = True
         self._follow_latest = False
         if unlinked:
             self.add_assistant_notice(
@@ -980,20 +1109,31 @@ class ChatPanel(QWidget):
                 "muted")
         for message in messages:
             if message.get("role") == "user":
-                self.add_user(str(message.get("content") or ""), message.get("created_at"))
+                self.add_user(str(message.get("content") or ""), message.get("created_at"),
+                              message_id=message.get("message_id"), readonly=unlinked)
                 continue
-            self.add_assistant(str(message.get("content") or ""), reliability=message.get("score"))
+            details = message.get("answer_details") or {}
+            saved_score = message.get("score") or {}
+            # Preserve the original score shown by older releases. Assessment data
+            # also covers recordings which do not have a separate displayed score.
+            if details.get("score_mode") == "no_code_evidence":
+                reliability = {"level": "不适用", "score": None, "reason": saved_score.get("reason")}
+            else:
+                reliability = {
+                    "level": saved_score.get("level") or details.get("level") or "待核验",
+                    "score": (saved_score["score"] if saved_score.get("score") is not None
+                              else details.get("score")),
+                    "reason": saved_score.get("reason"),
+                }
+            self.add_assistant(str(message.get("content") or ""), reliability=reliability)
             items = self._history_evidence_items(message.get("evidences") or [])
             if items:
                 self.add_evidence(items)
+            self.add_answer_statistics(details, historical=True)
         self.scroll_to_bottom()
 
-    def _set_example_question(self, text: str) -> None:
-        self.input.setPlainText(text)
-        self.input.setFocus()
-
     def clear(self) -> None:
-        self._clear_feed()
+        self.reset_hint("", project_ready=self._project_ready)
 
     def add_note(self, text: str, tone: str = "muted") -> None:
         self.add_assistant_notice(text, tone)
@@ -1004,9 +1144,31 @@ class ChatPanel(QWidget):
         bubble.set_notice(text, tone)
         self._add_row(bubble, False)
 
-    def add_user(self, text: str, created_at: Any = None) -> None:
-        """追加提问气泡；created_at 使用保存的发送时间，历史回放和实时提问一致。"""
-        self._add_row(UserBubble(text, created_at), True)
+    def add_user(self, text: str, created_at: Any = None, *,
+                 message_id: str | None = None, readonly: bool = False) -> UserBubble:
+        bubble = UserBubble(text, created_at, message_id=message_id, readonly=readonly)
+        bubble.delete_button.setEnabled(not self._actions_busy)
+        bubble.delete_requested.connect(self.message_delete_requested.emit)
+        self._active_turn = bubble
+        self._add_row(bubble, True)
+        return bubble
+
+    def mark_question_saved(self, created_at: str, message_id: str) -> None:
+        turn = self._active_turn
+        if turn is not None and turn.created_at == created_at:
+            turn.message_id = message_id
+
+    def contains_question(self, bubble: UserBubble) -> bool:
+        return bubble in self._sized_widgets
+
+    def remove_question(self, bubble: UserBubble) -> None:
+        for row in tuple(self._rows):
+            if row.question is bubble:
+                self._remove_row(row)
+        if self._active_turn is bubble:
+            self._active_turn = None
+        if not self._rows:
+            self.reset_hint("", project_ready=self._project_ready)
 
     def add_assistant(
         self,
@@ -1026,6 +1188,9 @@ class ChatPanel(QWidget):
             bubble.set_reliability(str(reliability["level"]), str(reliability.get("reason") or ""),
                                    reliability.get("score"))
         self._add_row(bubble, False)
+
+    def add_answer_statistics(self, details: dict, *, historical: bool = False) -> None:
+        self._add_row(AnswerStatisticsCard(details, historical=historical), False)
 
     def add_evidence(self, items: list[dict[str, Any]], title: str = "引用证据（点击定位源码）") -> None:
         if not items:
@@ -1105,6 +1270,8 @@ class ChatPanel(QWidget):
     def _add_row(self, widget: QWidget, align_right: bool | None) -> QWidget:
         row = QWidget()
         row.setObjectName("chatRow")
+        row.question = self._active_turn
+        self.messages.setCurrentWidget(self.scroll)
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
         is_system_reply = isinstance(widget, (AssistantBubble, ProgressBubble))
@@ -1170,7 +1337,7 @@ class ChatPanel(QWidget):
         self._rows.clear()
         self._sized_widgets.clear()
         self._busy_row = None
-        self._welcome = None
+        self._active_turn = None
 
     def _apply_widths(self) -> None:
         available = self.scroll.viewport().width()
@@ -1191,7 +1358,7 @@ class ChatPanel(QWidget):
                 widget.setMaximumWidth(note_width)
             elif isinstance(widget, UserBubble):
                 # 保持用户气泡的内容宽度契约。
-                widget.setFixedWidth(widget.preferred_width(user_limit))
+                widget.bubble.setFixedWidth(widget.preferred_width(user_limit))
             elif isinstance(widget, AssistantBubble):
                 # 回答气泡保持宽展示，避免 Markdown 内容被压成窄列。
                 widget.setFixedWidth(assistant_width)
@@ -1202,6 +1369,8 @@ class ChatPanel(QWidget):
                 # pass. Recalculate once more after geometry propagation so
                 # narrow panels do not retain a stale, oversized body height.
                 QTimer.singleShot(0, widget.body._sync_height)
+            elif isinstance(widget, AnswerStatisticsCard):
+                widget.setFixedWidth(assistant_width)
             elif isinstance(widget, ProgressBubble):
                 progress_limit = max(1, int(available * 0.9))
                 widget.setFixedWidth(min(progress_limit, widget.preferred_width(progress_limit)))
@@ -1247,6 +1416,8 @@ class ChatPanel(QWidget):
         self._follow_latest = bar.sliderPosition() >= bar.maximum() - 4
 
     def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Resize and watched is self.welcome_scroll.viewport():
+            self._fit_welcome()
         if watched is self.scroll.viewport() and event.type() == QEvent.Type.Wheel:
             delta = event.angleDelta().y() or event.pixelDelta().y()
             if delta:
@@ -1263,7 +1434,8 @@ class ChatPanel(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         super().resizeEvent(event)
         # 窄面板优先保留标题和入口按钮，隐藏只起说明作用的副标题。
-        self._header_hint.setVisible(self.width() >= 520)
+        self._header_hint.setText("回答只依据当前版本检索到的代码块"
+                                  if self.width() >= 520 else "")
         self._apply_widths()
         # 滚动区在父级 resizeEvent 之后才完成尺寸分配。
         QTimer.singleShot(0, self._apply_widths)

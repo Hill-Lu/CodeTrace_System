@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -641,10 +642,10 @@ class Repository:
     def save_completed_answer(self, conversation_id: str, project_id: str, question: str,
                               answer: str, evidence: list[dict], score: float | None,
                               level: str, reason: str, created_at: str,
-                              assessment: dict | None = None, version_id: str | None = None) -> str:
+                              assessment: dict | None = None, version_id: str | None = None,
+                              question_message_id: str | None = None) -> str:
         """完整回答、问题和证据原子保存，任何一项失败都回滚。"""
         from uuid import uuid4
-        import json
         if not answer.strip():
             raise ValueError("不能保存空回答")
         # 会话必须绑定到回答所依据的版本；调用方未显式给出时沿用评估记录中的版本。
@@ -660,7 +661,7 @@ class Repository:
             conn.executemany(
                 "INSERT INTO messages (message_id, conversation_id, role, content, created_at) "
                 "VALUES (?, ?, ?, ?, ?)", [
-                (str(uuid4()), conversation_id, "user", question, created_at),
+                (question_message_id or str(uuid4()), conversation_id, "user", question, created_at),
                 (answer_id, conversation_id, "assistant", answer, created_at),
             ])
             conn.executemany("INSERT INTO evidences VALUES (?, ?, ?, ?)", [
@@ -679,6 +680,7 @@ class Repository:
                         "query_plan": assessment.get("query_plan", {}),
                         "retrieval_stats": assessment.get("retrieval_stats", {}),
                         "assessment_stats": assessment.get("assessment_stats", {}),
+                        "chat_metrics": assessment.get("chat_metrics"),
                         "reliability": reliability, "mode": assessment.get("mode", "standard"),
                     }, ensure_ascii=False), created_at))
                 aspects = {item["aspect_id"]: item for item in assessment.get("query_plan", {}).get("aspects", [])}
@@ -757,6 +759,26 @@ class Repository:
                 "WHERE message_id IN (SELECT message_id FROM messages WHERE conversation_id=?)",
                 (conversation_id,),
             ).fetchall()}
+            answer_details = {}
+            for row in conn.execute(
+                "SELECT a.message_id, a.score_mode, a.reliability_score, a.reliability_level, a.details_json "
+                "FROM answer_assessments a JOIN messages m ON m.message_id=a.message_id "
+                "WHERE m.conversation_id=? AND m.role='assistant'", (conversation_id,),
+            ):
+                try:
+                    details = json.loads(row["details_json"])
+                except (TypeError, ValueError):
+                    details = {}
+                if not isinstance(details, dict):
+                    details = {}
+                answer_details[row["message_id"]] = {
+                    "score_mode": row["score_mode"],
+                    "level": row["reliability_level"],
+                    "score": row["reliability_score"],
+                    "retrieval_stats": details.get("retrieval_stats"),
+                    "assessment_stats": details.get("assessment_stats"),
+                    "chat_metrics": details.get("chat_metrics"),
+                }
             # 评估角色与支持度单独存放，回放时一并还原，历史证据分类与实时回答一致。
             assessments = {(row["message_id"], row["chunk_id"]): row for row in conn.execute(
                 "SELECT message_id, chunk_id, role, support_score FROM evidence_assessments "
@@ -776,7 +798,8 @@ class Repository:
             })
         return [
             {**dict(message), "evidences": grouped.get(message["message_id"], []),
-             "score": dict(scores[message["message_id"]]) if message["message_id"] in scores else None}
+             "score": dict(scores[message["message_id"]]) if message["message_id"] in scores else None,
+             "answer_details": answer_details.get(message["message_id"])}
             for message in messages
         ]
 
@@ -830,6 +853,46 @@ class Repository:
             counts["conversations"] = conn.execute(
                 "DELETE FROM conversations WHERE conversation_id=?", (conversation_id,)).rowcount
         return counts
+
+    def delete_question_turn(self, conversation_id: str, project_id: str, version_id: str,
+                             question_id: str) -> bool:
+        """Delete one verified question/answer pair. Return whether the session is empty."""
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            owner = conn.execute(
+                "SELECT project_id, version_id FROM conversations WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            if owner is None or (owner["project_id"], owner["version_id"]) != (project_id, version_id):
+                raise ValueError("会话不属于当前项目版本")
+            question = conn.execute(
+                "SELECT created_at FROM messages WHERE conversation_id=? AND message_id=? AND role='user'",
+                (conversation_id, question_id),
+            ).fetchone()
+            if question is None:
+                raise ValueError("找不到要删除的已保存提问")
+            pair = conn.execute(
+                "SELECT message_id, role FROM messages WHERE conversation_id=? AND created_at=? ORDER BY rowid",
+                (conversation_id, question["created_at"]),
+            ).fetchall()
+            if (len(pair) != 2 or pair[0]["message_id"] != question_id
+                    or pair[1]["role"] != "assistant"):
+                raise ValueError("无法安全识别这条历史提问对应的回答")
+            ids = (question_id, pair[1]["message_id"])
+            for table in ("evidences", "evidence_scores", "answer_assessments", "answer_aspects",
+                          "evidence_assessments"):
+                conn.execute(f"DELETE FROM {table} WHERE message_id IN (?, ?)", ids)
+            conn.execute("DELETE FROM messages WHERE message_id IN (?, ?)", ids)
+            latest = conn.execute(
+                "SELECT MAX(created_at) FROM messages WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()[0]
+            if latest is None:
+                conn.execute("DELETE FROM conversations WHERE conversation_id=?", (conversation_id,))
+                return True
+            conn.execute("UPDATE conversations SET updated_at=? WHERE conversation_id=?",
+                         (latest, conversation_id))
+            return False
 
     def get_answer_assessment(self, message_id: str):
         with self.connection() as conn:
