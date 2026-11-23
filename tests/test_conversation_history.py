@@ -14,13 +14,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication, QLabel, QTextBrowser
+from PySide6.QtCore import QEvent, QSettings
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QTextBrowser
 
 from app.storage.database import SCHEMA, Repository
 from app.projects.project_service import ProjectService
 from main import CodeLensWindow
-from ui.chat_panel import ChatPanel
+from ui.chat_panel import ChatPanel, UserBubble, format_question_time
 
 
 def _stamp(minutes: int = 0) -> str:
@@ -78,9 +79,18 @@ class ConversationStoreTests(unittest.TestCase):
                 answer: str, minutes: int = 0, chunk_id: str | None = None) -> str:
         evidence = [] if chunk_id is None else [
             {"chunk_id": chunk_id, "number": 1, "path": "demo.py", "start_line": 3, "end_line": 9}]
+        assessment = {"version_id": version_id}
+        if chunk_id is not None:
+            assessment.update({
+                "query_plan": {"aspects": [
+                    {"aspect_id": "a1", "text": "位置", "weight": 1.0}]},
+                "reliability": {"score": 0.8, "level": "高", "aspects": [
+                    {"aspect_id": "a1", "status": "covered"}]},
+                "analyses": {chunk_id: {"evidence_role": "direct", "evidence_score": 0.9}},
+            })
         return self.repository.save_completed_answer(
             conversation_id, project_id, question, answer, evidence, 0.82, "高", "证据说明",
-            _stamp(minutes), assessment={"version_id": version_id}, version_id=version_id)
+            _stamp(minutes), assessment=assessment, version_id=version_id)
 
     def test_conversations_are_isolated_by_project_and_version(self) -> None:
         self._answer("c1", "p1", "v1", "问题一", "回答一")
@@ -155,6 +165,80 @@ class ConversationStoreTests(unittest.TestCase):
         summary = self.repository.list_conversations("p1", "v1")[0]
         self.assertEqual(summary["conversation_id"], "c2")
         self.assertEqual(summary["preview"], "问题二")
+
+    TABLES = ("conversations", "messages", "evidences", "evidence_scores",
+              "answer_assessments", "answer_aspects", "evidence_assessments",
+              "assessment_failures")
+
+    def _table_counts(self) -> dict[str, int]:
+        with self.repository.connection() as conn:
+            return {table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                    for table in self.TABLES}
+
+    def _seed_failure(self) -> None:
+        with self.repository.connection() as conn:
+            conn.execute(
+                "INSERT INTO assessment_failures (failure_id, run_id, version_id, source, model, "
+                "batch_id, chunk_id, stage, reason_code, reason, exception_type, http_status, created_at) "
+                "VALUES ('f1', 'run-1', 'v1', 'evidence', 'm', 'b1', 'chunk-1', 'assess', "
+                "'request_error', 'detail', NULL, NULL, ?)", (_stamp(),))
+
+    def test_delete_conversation_removes_only_its_own_rows(self) -> None:
+        self._chunk("chunk-1", "v1")
+        self._answer("c1", "p1", "v1", "问题一", "回答一", chunk_id="chunk-1")
+        self._answer("c2", "p1", "v1", "问题二", "回答二", minutes=5)
+        self._seed_failure()
+
+        counts = self.repository.delete_conversation("c1", "p1", "v1")
+
+        self.assertEqual(counts["conversations"], 1)
+        self.assertEqual(counts["messages"], 2)
+        self.assertEqual(counts["evidences"], 1)
+        self.assertEqual(counts["evidence_scores"], 1)
+        self.assertEqual(counts["answer_assessments"], 1)
+        self.assertEqual(counts["answer_aspects"], 1)
+        self.assertEqual(counts["evidence_assessments"], 1)
+        self.assertEqual(self.repository.conversation_transcript("c1"), [])
+        self.assertEqual([row["conversation_id"] for row in
+                          self.repository.list_conversations("p1", "v1")], ["c2"])
+        # 其他会话的消息与引用全部保留。
+        remaining = self.repository.conversation_transcript("c2")
+        self.assertEqual([message["role"] for message in remaining], ["user", "assistant"])
+        # 评估失败诊断不在会话链上，按版本共用，不能被这条会话的删除带走。
+        self.assertEqual([row["failure_id"] for row in
+                          self.repository.list_assessment_failures(version_id="v1")], ["f1"])
+        # 重新打开数据库（模拟重启）后删除结果仍在，已删会话不会恢复。
+        reopened = Repository(self.repository.db_path)
+        self.assertEqual(reopened.conversation_transcript("c1"), [])
+        self.assertEqual([row["conversation_id"] for row in
+                          reopened.list_conversations("p1", "v1")], ["c2"])
+
+    def test_delete_conversation_rolls_back_when_any_table_fails(self) -> None:
+        self._chunk("chunk-1", "v1")
+        self._answer("c1", "p1", "v1", "问题一", "回答一", chunk_id="chunk-1")
+        before = self._table_counts()
+        with self.repository.connection() as conn:
+            conn.execute("CREATE TRIGGER fail_messages_delete BEFORE DELETE ON messages "
+                         "BEGIN SELECT RAISE(ABORT, 'test'); END")
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.repository.delete_conversation("c1", "p1", "v1")
+
+        # 证据先删、消息最后删；消息删除失败必须让整次删除回滚。
+        self.assertEqual(self._table_counts(), before)
+        self.assertEqual(len(self.repository.conversation_transcript("c1")), 2)
+
+    def test_delete_conversation_refuses_foreign_project_or_version(self) -> None:
+        self._answer("c1", "p1", "v1", "问题一", "回答一")
+        before = self._table_counts()
+
+        with self.assertRaises(ValueError):
+            self.repository.delete_conversation("c1", "p2", "v1")
+        with self.assertRaises(ValueError):
+            self.repository.delete_conversation("c1", "p1", "v2")
+
+        self.assertEqual(self._table_counts(), before)
+        self.assertEqual(len(self.repository.conversation_transcript("c1")), 2)
 
     def test_legacy_conversations_are_backfilled_only_when_unambiguous(self) -> None:
         path = self.root / "legacy.sqlite3"
@@ -285,6 +369,9 @@ class ConversationHistoryUiTests(unittest.TestCase):
         texts = self._feed_texts()
         self.assertIn("问题一", texts)
         self.assertIn("回答一", texts)
+        # 历史回放同样带发送时间，悬停即可看到（与保存时间一致）。
+        bubble = self.window.chat_panel.findChildren(UserBubble)[0]
+        self.assertEqual(bubble.time_label.text(), format_question_time(_stamp()))
 
     def test_switching_version_clears_previous_conversation(self) -> None:
         self._answer("chat-v1", self.first.version_id, "问题一", "回答一")
@@ -323,6 +410,63 @@ class ConversationHistoryUiTests(unittest.TestCase):
         # 默认恢复的是最近使用的会话，菜单里用 ● 标出。
         self.assertTrue(any(label.startswith("● ") and "问题一" in label for label in labels), labels)
 
+    def test_clear_chat_deletes_current_conversation_and_keeps_others(self) -> None:
+        self._answer("chat-v1", self.first.version_id, "问题一", "回答一")
+        self._answer("chat-v2", self.first.version_id, "问题二", "回答二")
+        self.assertTrue(self.window._open_saved_version(self.first.version_id))
+        self.assertEqual(self.window.current_conversation_id, "chat-v2")
+
+        with patch("main.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as confirm:
+            self.window.clear_chat()
+
+        prompt = confirm.call_args.args[2]
+        for text in ("当前会话", "其他会话", "无法恢复"):
+            self.assertIn(text, prompt)
+        self.assertIsNone(self.window.current_conversation_id)
+        # 只删除当前会话；其他会话的消息、证据和评估记录保留。
+        self.assertEqual(self.repository.conversation_transcript("chat-v2"), [])
+        self.assertEqual(len(self.repository.conversation_transcript("chat-v1")), 2)
+        labels = self._menu_labels()
+        self.assertFalse(any("问题二" in label for label in labels), labels)
+        self.assertTrue(any("问题一" in label for label in labels), labels)
+        texts = self._feed_texts()
+        self.assertNotIn("回答二", texts)
+        self.assertIn("已清空", " ".join(texts))
+
+        # 模拟重启：重新从数据库恢复该版本，已删除会话不会回来。
+        self.assertTrue(self.window._open_saved_version(self.first.version_id))
+        self.assertEqual(self.window.current_conversation_id, "chat-v1")
+        texts = self._feed_texts()
+        self.assertIn("回答一", texts)
+        self.assertNotIn("回答二", texts)
+
+    def test_clear_chat_cancel_keeps_data_and_display(self) -> None:
+        self._answer("chat-v1", self.first.version_id, "问题一", "回答一")
+        self.assertTrue(self.window._open_saved_version(self.first.version_id))
+
+        with patch("main.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
+            self.window.clear_chat()
+
+        self.assertEqual(self.window.current_conversation_id, "chat-v1")
+        self.assertEqual(len(self.repository.conversation_transcript("chat-v1")), 2)
+        self.assertIn("回答一", self._feed_texts())
+
+    def test_clear_chat_failure_rolls_back_and_keeps_display(self) -> None:
+        self._answer("chat-v1", self.first.version_id, "问题一", "回答一")
+        self.assertTrue(self.window._open_saved_version(self.first.version_id))
+        with self.repository.connection() as conn:
+            conn.execute("CREATE TRIGGER fail_messages_delete BEFORE DELETE ON messages "
+                         "BEGIN SELECT RAISE(ABORT, 'test'); END")
+
+        with patch("main.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes), \
+             patch("main.QMessageBox.critical") as critical:
+            self.window.clear_chat()
+
+        critical.assert_called_once()
+        self.assertEqual(self.window.current_conversation_id, "chat-v1")
+        self.assertEqual(len(self.repository.conversation_transcript("chat-v1")), 2)
+        self.assertIn("回答一", self._feed_texts())
+
     def test_unlinked_legacy_conversation_is_view_only(self) -> None:
         with self.repository.connection() as conn:
             conn.execute(
@@ -344,6 +488,65 @@ class ConversationHistoryUiTests(unittest.TestCase):
         self.assertIn("旧回答", texts)
         # 只读查看：不会把后续提问写进这条没有版本归属的旧会话。
         self.assertIsNone(self.window.current_conversation_id)
+
+
+class QuestionTimeAndCopyTests(unittest.TestCase):
+    """提问时间格式与悬停复制。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_same_year_and_cross_year_formats_use_local_time(self) -> None:
+        zone = datetime.now().astimezone().tzinfo
+        now = datetime(2026, 11, 23, 12, 0, tzinfo=zone)
+
+        same_year = datetime(2026, 3, 5, 9, 7, tzinfo=zone).isoformat()
+        self.assertEqual(format_question_time(same_year, now), "03月05日 09:07")
+        previous_year = datetime(2025, 12, 31, 23, 30, tzinfo=zone).isoformat()
+        self.assertEqual(format_question_time(previous_year, now), "2025年12月31日 23:30")
+
+        # 数据库保存的是 UTC；展示前先转成本地时间再判断年份。
+        utc = datetime(2026, 1, 1, 0, 30, tzinfo=timezone.utc)
+        expected = utc.astimezone().strftime("%m月%d日 %H:%M")
+        self.assertEqual(format_question_time(utc.isoformat(), now), expected)
+        self.assertEqual(format_question_time(""), "")
+        self.assertEqual(format_question_time("not-a-time"), "")
+
+    def test_hover_shows_time_and_copy_button_copies_original_text(self) -> None:
+        panel = ChatPanel()
+        panel.resize(720, 480)
+        panel.show()
+        question = "这个函数在哪里被调用？\n第二行保持原样"
+        created = datetime(2026, 10, 16, 12, 0, tzinfo=timezone.utc).isoformat()
+        panel.add_user(question, created)
+        for _ in range(3):
+            QApplication.processEvents()
+        bubble = panel.findChildren(UserBubble)[0]
+
+        self.assertTrue(bubble.meta.isHidden())
+        QApplication.sendEvent(bubble, QEvent(QEvent.Type.Enter))
+        self.assertFalse(bubble.meta.isHidden())
+        self.assertEqual(bubble.time_label.text(), format_question_time(created))
+
+        bubble.copy_button.click()
+        self.assertEqual(QApplication.clipboard().text(), question)
+        self.assertEqual(bubble.copy_button.text(), "已复制")
+
+        with patch.object(UserBubble, "_cursor_inside", return_value=False):
+            bubble.leaveEvent(QEvent(QEvent.Type.Leave))
+            QTest.qWait(240)
+        self.assertTrue(bubble.meta.isHidden())
+        panel.close()
+
+    def test_history_replay_shows_saved_time(self) -> None:
+        panel = ChatPanel()
+        panel.replay([{"role": "user", "content": "旧问题",
+                       "created_at": "2025-06-01T08:05:00+00:00"}])
+        bubble = panel.findChildren(UserBubble)[0]
+        self.assertEqual(bubble.time_label.text(),
+                         format_question_time("2025-06-01T08:05:00+00:00"))
+        panel.close()
 
 
 if __name__ == "__main__":

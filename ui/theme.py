@@ -127,6 +127,15 @@ QComboBox#analysisModeSelector::down-arrow, QComboBox#versionSelector::down-arro
 #chatExampleButton:hover { background: @hover; border-color: @accent; }
 #chatSystemNote { background: transparent; color: @muted; }
 #chatSystemNoteError { background: transparent; color: @error; }
+/* 提问悬停信息：时间与复制按钮位于气泡内部，保持与提问同色系。 */
+#chatUserMeta { background: transparent; }
+#chatUserTime { background: transparent; color: @on_accent; font-size: 11px; }
+#chatCopyButton { background: transparent; color: @on_accent; border: 1px solid rgba(255, 255, 255, 0.45); border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 500; }
+#chatCopyButton:hover { background: rgba(255, 255, 255, 0.18); border-color: rgba(255, 255, 255, 0.7); }
+/* 问答主按钮：生成期间在原位置切换为“停止回答”，失败或结束后恢复主色。 */
+QPushButton#chatAskButton[role="stop"] { background: @raised; color: @error; border: 1px solid @error; }
+QPushButton#chatAskButton[role="stop"]:hover { background: @hover; }
+QPushButton#chatAskButton[role="stop"]:disabled { background: @raised; color: @muted; border-color: @border; }
 #chatAnalysisNote { background: @raised; color: @muted; border-radius: 7px; padding: 6px 8px; }
 #reliabilityCard { background: @raised; border: 1px solid @hover; border-radius: 12px; }
 #coverageItem { background: @surface; border: 1px solid @hover; border-radius: 8px; }

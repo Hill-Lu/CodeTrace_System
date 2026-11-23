@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, Signal, QEvent
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QCursor, QPainter, QPen
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QDialog,
     QMenu,
@@ -31,8 +33,38 @@ from .combo_box import RoundedComboBox
 from .theme import ACCENT, current_colors, set_tone
 
 
-ASK_BUTTON_TEXT = "问答并引用"
-BUSY_BUTTON_TEXT = "回答生成中…"
+ASK_BUTTON_TEXT = "回答并引用"
+STOP_BUTTON_TEXT = "停止回答"
+STOPPING_BUTTON_TEXT = "正在停止…"
+
+
+def _local_datetime(value: Any) -> datetime | None:
+    """把保存下来的 ISO 时间转换为本地时间。
+
+    数据库写入的是带时区的 UTC 时间；没有时区的旧值按本地时间解释，避免重复
+    换算把时间整体推移几个小时。无法解析时返回 None，由调用方决定回退展示。
+    """
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        stamp = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo is None else stamp.astimezone()
+
+
+def format_question_time(created_at: Any, now: datetime | None = None) -> str:
+    """按“同年省略年份、跨年补全年份”的格式展示提问发送时间。"""
+    stamp = _local_datetime(created_at)
+    if stamp is None:
+        return ""
+    reference = now.astimezone() if isinstance(now, datetime) else datetime.now().astimezone()
+    if stamp.year == reference.year:
+        return stamp.strftime("%m月%d日 %H:%M")
+    return stamp.strftime("%Y年%m月%d日 %H:%M")
 
 class _EvidenceToggle(QPushButton):
     """保留单行按钮样式，窄窗口只省略尾部，完整信息保留在悬停提示中。"""
@@ -125,26 +157,100 @@ class _QuestionInput(QPlainTextEdit):
 
 
 class UserBubble(QFrame):
-    """提问气泡，右对齐、蓝底白字。"""
+    """提问气泡，右对齐、蓝底白字；悬停时在提问下方显示时间和复制按钮。"""
 
-    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+    def __init__(self, text: str, created_at: Any = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("chatBubbleUser")
+        self._text = text
+        self.created_at = created_at or datetime.now().astimezone().isoformat()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 9, 12, 9)
+        layout.setSpacing(2)
         self.label = QLabel(text)
         self.label.setObjectName("chatBubbleUserText")
         self.label.setWordWrap(True)
         self.label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.label)
+
+        # 悬停信息默认隐藏，鼠标离开气泡后自动收起，不占用正常阅读空间。
+        self.meta = QWidget()
+        self.meta.setObjectName("chatUserMeta")
+        meta_layout = QHBoxLayout(self.meta)
+        meta_layout.setContentsMargins(0, 0, 0, 0)
+        meta_layout.setSpacing(6)
+        self.time_label = QLabel(format_question_time(self.created_at))
+        self.time_label.setObjectName("chatUserTime")
+        self.time_label.setToolTip("提问发送时间（本地时间）")
+        meta_layout.addWidget(self.time_label)
+        meta_layout.addStretch(1)
+        self.copy_button = QPushButton("复制")
+        self.copy_button.setObjectName("chatCopyButton")
+        self.copy_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_button.setToolTip("复制这条提问的原文")
+        self.copy_button.setAccessibleName("复制提问")
+        self.copy_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.copy_button.clicked.connect(self.copy_text)
+        meta_layout.addWidget(self.copy_button)
+        self.meta.hide()
+        layout.addWidget(self.meta)
+        self.meta.installEventFilter(self)
+
     def preferred_width(self, maximum: int) -> int:
-        """短消息贴合文字，长消息达到上限后换行。"""
+        """短消息贴合文字，长消息达到上限后换行；宽度至少容纳悬停信息。"""
         metrics = self.label.fontMetrics()
         lines = self.label.text().splitlines() or [""]
         text_width = max(metrics.horizontalAdvance(line.expandtabs(4)) for line in lines)
         margins = self.layout().contentsMargins()
-        natural = text_width + margins.left() + margins.right() + 2
+        meta_width = self.meta.sizeHint().width()
+        natural = max(text_width, meta_width) + margins.left() + margins.right() + 2
         return max(48, min(maximum, natural))
+
+    def enterEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self.meta.show()
+        self.updateGeometry()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        # 子控件（复制按钮）也在气泡范围内，留一点时间让鼠标移入再判断。
+        QTimer.singleShot(160, self._hide_meta_if_outside)
+        super().leaveEvent(event)
+
+    def eventFilter(self, watched, event):
+        if watched is self.meta:
+            if event.type() == QEvent.Type.Enter:
+                self.meta.show()
+            elif event.type() == QEvent.Type.Leave:
+                QTimer.singleShot(160, self._hide_meta_if_outside)
+        return super().eventFilter(watched, event)
+
+    def _hide_meta_if_outside(self) -> None:
+        try:
+            if self._cursor_inside():
+                return
+            self.meta.hide()
+            self.updateGeometry()
+        except RuntimeError:
+            # 气泡可能在 160ms 内随清空对话一起销毁，迟到定时器直接忽略。
+            return
+
+    def _cursor_inside(self) -> bool:
+        try:
+            return self.rect().contains(self.mapFromGlobal(QCursor.pos()))
+        except RuntimeError:
+            return False
+
+    def copy_text(self) -> None:
+        """复制提问原文，并短暂显示复制结果。"""
+        QApplication.clipboard().setText(self._text)
+        self.copy_button.setText("已复制")
+        QTimer.singleShot(1200, self._reset_copy_button)
+
+    def _reset_copy_button(self) -> None:
+        try:
+            self.copy_button.setText("复制")
+        except RuntimeError:
+            return
 
 
 class AssistantBubble(QFrame):
@@ -284,7 +390,8 @@ class WelcomeCard(QFrame):
 
     example_requested = Signal(str)
 
-    def __init__(self, parent: QWidget | None = None, *, project_ready: bool = True) -> None:
+    def __init__(self, parent: QWidget | None = None, *, project_ready: bool = True,
+                 message: str = "") -> None:
         super().__init__(parent)
         self.setObjectName("chatWelcomeCard")
         layout = QVBoxLayout(self)
@@ -300,8 +407,8 @@ class WelcomeCard(QFrame):
         title.setObjectName("chatWelcomeTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title)
-        intro = QLabel("检索代码结构、分析调用关系，并用可追溯证据回答问题。" if project_ready
-                       else "先在中间打开项目，再按下面的步骤准备代码问答。")
+        intro = QLabel(message or ("检索代码结构、分析调用关系，并用可追溯证据回答问题。" if project_ready
+                                   else "先在中间打开项目，再按下面的步骤准备代码问答。"))
         intro.setObjectName("mutedLabel")
         intro.setWordWrap(True)
         intro.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -429,11 +536,12 @@ class ChatPanel(QWidget):
 
     对外只暴露信号和几个渲染方法，主窗口不需要了解内部控件结构：
 
-    - ``search_requested`` / ``ask_requested`` / ``clear_requested``：用户动作
+    - ``ask_requested`` / ``clear_requested`` / ``stop_requested``：用户动作；
+      “回答并引用”在生成期间原位变成“停止回答”，同一个按钮先发
+      ``ask_requested``、生成中再发 ``stop_requested``。
     - ``evidence_activated``：点击证据卡片，携带 chunk 定位信息
     """
 
-    search_requested = Signal()
     ask_requested = Signal()
     clear_requested = Signal()
     stop_requested = Signal()
@@ -461,6 +569,7 @@ class ChatPanel(QWidget):
         self._stream_timer.setSingleShot(True)
         self._stream_timer.setInterval(40)
         self._stream_timer.timeout.connect(self._flush_stream)
+        self._answering = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -480,6 +589,7 @@ class ChatPanel(QWidget):
         hint = QLabel("回答只依据当前版本检索到的代码块")
         hint.setObjectName("mutedLabel")
         header.addWidget(hint)
+        self._header_hint = hint
         header.addStretch()
         # 会话入口放在标题行，切换项目或版本后由 set_conversations 刷新。
         self.history_button = QPushButton("历史会话")
@@ -516,13 +626,6 @@ class ChatPanel(QWidget):
         self.scroll.setWidget(self.feed)
         root.addWidget(self.scroll, 1)
 
-        # 固定在消息区底部、输入框上方，不随消息滚动。
-        self.stop_button = QPushButton("停止回答")
-        self.stop_button.setObjectName("ghostButton")
-        self.stop_button.clicked.connect(self.stop_requested.emit)
-        self.stop_button.hide()
-        root.addWidget(self.stop_button)
-
         self.input = _QuestionInput()
         self.input.setObjectName("questionInput")
         self.input.setPlaceholderText("例如：这个项目的用户登录流程在哪里实现？")
@@ -541,14 +644,13 @@ class ChatPanel(QWidget):
         self.mode_selector.addItem("深入分析", "deep")
         self.mode_selector.setToolTip("标准适合定位和单一方法；深入适合调用链、架构和跨文件问题")
         actions.addWidget(self.mode_selector)
-        self.search_button = QPushButton("语义检索")
-        self.search_button.setObjectName("ghostButton")
-        self.search_button.setIcon(icon("search", "#46566E", 15))
-        self.search_button.clicked.connect(lambda: self.search_requested.emit())
-        actions.addWidget(self.search_button)
+        # 问答只有一个主按钮：空闲时提交问题，生成中在原位置变成“停止回答”。
         self.ask_button = QPushButton(ASK_BUTTON_TEXT)
+        self.ask_button.setObjectName("chatAskButton")
+        self.ask_button.setProperty("role", "ask")
         self.ask_button.setIcon(icon("chat", "#FFFFFF", 15))
-        self.ask_button.clicked.connect(lambda: self.ask_requested.emit())
+        self.ask_button.setToolTip("检索当前版本代码并生成带引用的回答")
+        self.ask_button.clicked.connect(self._on_ask_clicked)
         actions.addWidget(self.ask_button)
         root.addLayout(actions)
 
@@ -573,7 +675,8 @@ class ChatPanel(QWidget):
             self._stream_label.setText("正在生成证据…")
             self._scroll_to_bottom()
 
-    def add_reliability(self, result: dict | None, stats: dict, mode: str, question: str = "", evidence: list | None = None) -> None:
+    def add_reliability(self, result: dict | None, stats: dict, mode: str,
+                        evidence: list | None = None) -> None:
         """只在完成结构化核验后显示程序计算的可靠度。"""
         bubbles = self.findChildren(AssistantBubble)
         host = bubbles[-1] if bubbles else None
@@ -667,62 +770,66 @@ class ChatPanel(QWidget):
         layout.addWidget(details_button)
         layout.addWidget(details)
         label("可靠度反映本次源码证据的支持程度，不是答案正确的概率。", muted=True)
-        missing = [item["text"] for item in aspects if answer_status(item) != "covered" or item.get("evidence_status") == "insufficient"]
-        if missing:
-            button = QPushButton("继续补充解答与证据")
-            button.setObjectName("ghostButton")
-            button.clicked.connect(lambda: self._prepare_followup("请进一步检索并解释：" + "；".join(missing)))
-            layout.addWidget(button)
-        more = QPushButton("更多操作")
-        more.setObjectName("ghostButton")
-        menu = QMenu(more)
-        for text, prompt in (("查看调用链", "请结合调用关系分析：" + question),
-                             ("重新生成详细回答", "请完整回答并核对每个问题要点：" + question)):
-            menu.addAction(text).triggered.connect(lambda _checked=False, text=prompt: self._prepare_followup(text))
-        more.setMenu(menu)
-        layout.addWidget(more)
         if host is not None:
             host._layout.addWidget(card)
         else:
             self._add_row(card, False)
 
-    def _prepare_followup(self, text: str) -> None:
-        self.mode_selector.setCurrentIndex(1)
-        self.input.setPlainText(text)
-        self.input.setFocus()
-
     def clear_question(self) -> None:
         self.input.clear()
 
     def set_busy(self, busy: bool, message: str = "") -> None:
-        """切换回答生成中的状态，避免重复提交。"""
-        self.ask_button.setEnabled(not busy)
-        self.search_button.setEnabled(not busy)
+        """回答生成中把主按钮原位切换为“停止回答”，结束后恢复原状态。"""
+        self._apply_busy(bool(busy), False, bool(busy), message or "正在生成回答…")
+
+    def set_task_state(self, kind, state, busy):
+        """按任务状态更新问答区；回答任务使用原位停止，其他任务禁用入口。"""
+        answering = bool(busy) and kind == "answer"
+        stopping = answering and state in {"stopping", "exiting"}
+        self._apply_busy(
+            answering, stopping, bool(busy),
+            "正在检索代码…" if kind == "search" else "正在检索代码并生成回答…")
+
+    def _apply_busy(self, answering: bool, stopping: bool, busy: bool, message: str) -> None:
+        was_answering = self._answering
+        self._answering = answering
+        if answering:
+            # 同一个按钮：生成中变成“停止回答”，停止中显示进度并禁用。
+            self.ask_button.setText(STOPPING_BUTTON_TEXT if stopping else STOP_BUTTON_TEXT)
+            self.ask_button.setIcon(icon("stop", current_colors()["error"], 15))
+            self.ask_button.setToolTip("停止当前回答：已显示片段保留，但不写入历史")
+            self._set_ask_role("stop")
+            self.ask_button.setEnabled(not stopping)
+        else:
+            self.ask_button.setText(ASK_BUTTON_TEXT)
+            self.ask_button.setIcon(icon("chat", "#FFFFFF", 15))
+            self.ask_button.setToolTip("检索当前版本代码并生成带引用的回答")
+            self._set_ask_role("ask")
+            self.ask_button.setEnabled(not busy)
         self.clear_button.setEnabled(not busy)
         # 任务期间禁止切换会话，避免打乱正在生成的回答；没有历史时保持禁用。
         self.history_button.setEnabled(not busy and self._history_available)
         self.input.setReadOnly(busy)
-        self.ask_button.setText(BUSY_BUTTON_TEXT if busy else ASK_BUTTON_TEXT)
-        if busy:
+        if answering and not was_answering:
             if self._busy_row is None:
-                self._busy_row = self._add_row(ProgressBubble(message or "正在生成回答…"), False)
-        elif self._busy_row is not None:
-            self._remove_row(self._busy_row)
-            self._busy_row = None
+                self._busy_row = self._add_row(ProgressBubble(message), False)
+        elif not answering and was_answering:
+            if self._busy_row is not None:
+                self._remove_row(self._busy_row)
+                self._busy_row = None
 
-    def set_task_state(self, kind, state, busy):
-        conversational = busy and kind in {"answer", "search"}
-        if not conversational or not getattr(self, "_task_conversational", False):
-            self.set_busy(conversational, "正在检索代码…" if kind == "search" else "正在检索代码并生成回答…")
-        self._task_conversational = conversational
-        self.ask_button.setEnabled(not busy)
-        self.search_button.setEnabled(not busy)
-        self.clear_button.setEnabled(not busy)
-        self.input.setReadOnly(busy)
-        stopping = state in {"stopping", "exiting"}
-        self.stop_button.setVisible(conversational)
-        self.stop_button.setEnabled(conversational and not stopping)
-        self.stop_button.setText("正在停止…" if stopping else "停止检索" if kind == "search" else "停止回答")
+    def _on_ask_clicked(self) -> None:
+        if self._answering:
+            self.stop_requested.emit()
+        else:
+            self.ask_requested.emit()
+
+    def _set_ask_role(self, role: str) -> None:
+        if self.ask_button.property("role") == role:
+            return
+        self.ask_button.setProperty("role", role)
+        self.ask_button.style().unpolish(self.ask_button)
+        self.ask_button.style().polish(self.ask_button)
 
     # ---------------------------------------------------------------- 消息流
 
@@ -798,7 +905,7 @@ class ChatPanel(QWidget):
 
     def reset_hint(self, text: str, *, project_ready: bool = True) -> None:
         self._clear_feed()
-        self._welcome = WelcomeCard(project_ready=project_ready)
+        self._welcome = WelcomeCard(project_ready=project_ready, message=text)
         self._welcome.example_requested.connect(self._set_example_question)
         self._add_row(self._welcome, None)
 
@@ -873,7 +980,7 @@ class ChatPanel(QWidget):
                 "muted")
         for message in messages:
             if message.get("role") == "user":
-                self.add_user(str(message.get("content") or ""))
+                self.add_user(str(message.get("content") or ""), message.get("created_at"))
                 continue
             self.add_assistant(str(message.get("content") or ""), reliability=message.get("score"))
             items = self._history_evidence_items(message.get("evidences") or [])
@@ -897,8 +1004,9 @@ class ChatPanel(QWidget):
         bubble.set_notice(text, tone)
         self._add_row(bubble, False)
 
-    def add_user(self, text: str) -> None:
-        self._add_row(UserBubble(text), True)
+    def add_user(self, text: str, created_at: Any = None) -> None:
+        """追加提问气泡；created_at 使用保存的发送时间，历史回放和实时提问一致。"""
+        self._add_row(UserBubble(text, created_at), True)
 
     def add_assistant(
         self,
@@ -1154,6 +1262,8 @@ class ChatPanel(QWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         super().resizeEvent(event)
+        # 窄面板优先保留标题和入口按钮，隐藏只起说明作用的副标题。
+        self._header_hint.setVisible(self.width() >= 520)
         self._apply_widths()
         # 滚动区在父级 resizeEvent 之后才完成尺寸分配。
         QTimer.singleShot(0, self._apply_widths)

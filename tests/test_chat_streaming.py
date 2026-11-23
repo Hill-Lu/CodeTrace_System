@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QSettings, QEventLoop, QTimer, Qt
-from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QPushButton, QVBoxLayout
 
 from app.qa.chat_service import ChatService, IncompleteAnswerError
 from app.storage.database import Repository
@@ -300,9 +300,8 @@ class ChatStreamIntegrationTests(unittest.TestCase):
         self.assertIn("生成", self.window.statusBar().currentMessage())
         self.assertEqual(self.counts(), (0, 0, 0))
         self.assertFalse(self.window.chat_panel.clear_button.isEnabled())
-        self.window.clear_chat()
-        self.assertEqual(len(self.window.chat_panel.findChildren(AssistantBubble)), 1)
-        self.window.ask_question()  # 键盘或程序重复提交也不能启动第二个线程。
+        # 生成期间再次提交（键盘或程序调用）不能启动第二个线程，只保留当前回答。
+        self.window.ask_question()
         self.release.set()
         self.wait_until(lambda: not self.window._answer_busy)
         self.assertEqual(self.counts(), (2, 1, 1))
@@ -313,6 +312,77 @@ class ChatStreamIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self.window.chat_panel.findChildren(EvidenceCard)), 1)
         self.assertIn("问答完成", self.window.statusBar().currentMessage())
         self.assertTrue(self.window.chat_panel.ask_button.isEnabled())
+
+    def test_removed_buttons_are_gone_and_only_the_primary_action_remains(self):
+        panel = self.window.chat_panel
+        texts = {button.text() for button in panel.findChildren(QPushButton)}
+        for removed in ("语义检索", "继续补充解答与证据", "更多操作"):
+            self.assertNotIn(removed, texts)
+        self.assertFalse(hasattr(panel, "search_button"))
+        self.assertFalse(hasattr(panel, "stop_button"))
+        self.assertEqual(panel.ask_button.text(), "回答并引用")
+        self.assertEqual(panel.ask_button.property("role"), "ask")
+
+    def test_chunk_table_keeps_readable_headers_and_path_tooltips(self):
+        table = self.window.chunk_table
+        self.assertGreaterEqual(table.horizontalHeader().minimumSectionSize(), 80)
+        record = {"relative_path": "src/very/long/path/to/demo.py", "language": "python",
+                  "node_type": "function", "symbol_name": "very_long_symbol_name_to_read",
+                  "start_line": 10, "end_line": 20, "parse_mode": "结构化分块",
+                  "absolute_path": "C:/demo.py", "score": 0.5, "confidence": None}
+        table.setRowCount(1)
+        self.window._set_chunk_row(0, record)
+        self.assertEqual(table.item(0, 0).toolTip(), record["relative_path"])
+        self.assertEqual(table.item(0, 3).toolTip(), record["symbol_name"])
+
+    def test_answer_button_switches_in_place_and_restores_after_stop(self):
+        self.start_stream()
+        panel = self.window.chat_panel
+        # 同一个按钮对象原位切换，不新增第二个“停止回答”按钮。
+        self.assertEqual(panel.ask_button.text(), "停止回答")
+        self.assertEqual(panel.ask_button.property("role"), "stop")
+        self.assertTrue(panel.ask_button.isEnabled())
+        stop_buttons = [button for button in panel.findChildren(QPushButton)
+                        if button.text() == "停止回答"]
+        self.assertEqual(stop_buttons, [panel.ask_button])
+
+        panel.ask_button.click()
+        self.assertEqual(panel.ask_button.text(), "正在停止…")
+        self.assertFalse(panel.ask_button.isEnabled())
+        self.assertIn("正在停止", self.window.statusBar().currentMessage())
+
+        self.release.set()
+        self.wait_until(lambda: not self.window.tasks.busy)
+        self.assertEqual(panel.ask_button.text(), "回答并引用")
+        self.assertTrue(panel.ask_button.isEnabled())
+        self.assertEqual(panel.ask_button.property("role"), "ask")
+        self.assertEqual(self.counts(), (0, 0, 0))
+
+    def test_clear_during_answer_stops_first_and_saves_nothing(self):
+        self.start_stream()
+        # 清空按钮在生成中禁用；直接调用也只会先安全停止，不会删除或写入半截回答。
+        self.window.clear_chat()
+        self.assertEqual(self.window.tasks.state, "stopping")
+        self.assertIn("正在停止回答", self.window.statusBar().currentMessage())
+        self.assertEqual(self.window.chat_panel.ask_button.text(), "正在停止…")
+        self.release.set()
+        self.wait_until(lambda: not self.window.tasks.busy)
+        self.assertEqual(self.counts(), (0, 0, 0))
+        self.assertEqual(self.window.chat_panel.ask_button.text(), "回答并引用")
+
+    def test_reliability_card_has_no_follow_up_or_more_actions(self):
+        panel = self.window.chat_panel
+        result = {"score": .75, "level": "中", "evidence_support": .9, "coverage_score": .5,
+                  "grounded_claim_ratio": 1, "citation_accuracy": 1, "contradiction_penalty": 0,
+                  "contradictions": [], "aspects": [
+                      {"text": "文件位置", "status": "covered", "supporting_evidence": [1]},
+                      {"text": "异常处理", "status": "partial", "supporting_evidence": [1],
+                       "missing_reason": "缺少服务层"}]}
+        panel.add_assistant("回答")
+        panel.add_reliability(result, {"final_evidence": 1}, "full", [])
+        texts = {button.text() for button in panel.findChildren(QPushButton)}
+        self.assertNotIn("继续补充解答与证据", texts)
+        self.assertNotIn("更多操作", texts)
 
     def test_daily_chat_without_evidence_is_saved_and_shows_low_relevance(self):
         from app.qa.evidence_service import fallback_query_plan
@@ -344,6 +414,7 @@ class ChatStreamIntegrationTests(unittest.TestCase):
         self.assertTrue(any("未保存" in label.text() for label in self.window.chat_panel.findChildren(QLabel)))
         self.assertEqual(len(self.window.chat_panel.findChildren(EvidenceCard)), 0)
         self.assertTrue(self.window.chat_panel.ask_button.isEnabled())
+        self.assertEqual(self.window.chat_panel.ask_button.text(), "回答并引用")
         self.assertIsNone(self.window.chat_panel._stream_bubble)
         # 同一窗口失败后再次提问，不能把前一次的片段拼进新回答。
         self.window.chat_service, _, _ = make_service([chunk("重试后的完整回答 [1]", "stop")])
@@ -396,9 +467,11 @@ class ChatStreamIntegrationTests(unittest.TestCase):
                 self.wait_until(entered.is_set)
                 if phase == "output":
                     self.wait_until(lambda: self.window.chat_panel._stream_bubble is not None)
-                self.window.chat_panel.stop_button.click()
-                self.assertEqual(self.window.chat_panel.stop_button.text(), "正在停止…")
-                self.assertFalse(self.window.chat_panel.stop_button.isEnabled())
+                # 问答只有一个主按钮：生成期间原位显示“停止回答”。
+                self.assertEqual(self.window.chat_panel.ask_button.text(), "停止回答")
+                self.window.chat_panel.ask_button.click()
+                self.assertEqual(self.window.chat_panel.ask_button.text(), "正在停止…")
+                self.assertFalse(self.window.chat_panel.ask_button.isEnabled())
                 self.assertFalse(self.window.tasks.available)
                 self.window.ask_question()
                 self.wait_until(lambda: not self.window.tasks.busy)

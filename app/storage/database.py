@@ -780,6 +780,57 @@ class Repository:
             for message in messages
         ]
 
+    def conversation_owner(self, conversation_id: str) -> dict | None:
+        """返回会话所属项目和版本；会话不存在时返回 None。"""
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT project_id, version_id FROM conversations WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_conversation(self, conversation_id: str, project_id: str | None = None,
+                            version_id: str | None = None) -> dict[str, int]:
+        """按会话删除问答数据，返回各表实际删除行数。
+
+        删除范围严格限制在这条会话自己的消息链上：conversations → messages →
+        evidences / evidence_scores / answer_assessments / answer_aspects /
+        evidence_assessments。部分旧库的表没有级联外键，因此逐表显式删除；
+        所有语句在同一个事务里执行，任何一步失败都会回滚，界面不会出现
+        “显示已清空、数据仍在”的状态。
+
+        ``assessment_failures`` 只按 run_id / version_id / chunk_id 记录模型评估
+        诊断，与会话和消息没有关联。按版本删除会连带删掉同一版本其他会话仍在
+        使用的诊断记录，因此这里不删除它。
+
+        传入 project_id / version_id 时先校验归属，避免当前会话指向别的项目或
+        版本时误删其他历史。
+        """
+        counts = {table: 0 for table in (
+            "conversations", "messages", "evidences", "evidence_scores",
+            "answer_assessments", "answer_aspects", "evidence_assessments")}
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT project_id, version_id FROM conversations WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            if row is None:
+                return counts
+            if project_id is not None and row["project_id"] != project_id:
+                raise ValueError("会话不属于当前项目，拒绝删除")
+            if version_id is not None and row["version_id"] != version_id:
+                raise ValueError("会话不属于当前版本，拒绝删除")
+            message_scope = "message_id IN (SELECT message_id FROM messages WHERE conversation_id=?)"
+            for table in ("evidences", "evidence_scores", "answer_assessments",
+                          "answer_aspects", "evidence_assessments"):
+                counts[table] = conn.execute(
+                    f"DELETE FROM {table} WHERE {message_scope}", (conversation_id,)).rowcount
+            counts["messages"] = conn.execute(
+                "DELETE FROM messages WHERE conversation_id=?", (conversation_id,)).rowcount
+            counts["conversations"] = conn.execute(
+                "DELETE FROM conversations WHERE conversation_id=?", (conversation_id,)).rowcount
+        return counts
+
     def get_answer_assessment(self, message_id: str):
         with self.connection() as conn:
             return conn.execute("SELECT * FROM answer_assessments WHERE message_id=?", (message_id,)).fetchone()

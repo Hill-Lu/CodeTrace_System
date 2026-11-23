@@ -306,9 +306,9 @@ class SettingsDialog(QDialog):
                 error=False,
             )
         elif not values["embedding/key"]:
-            self._set_status("提示：尚未填写 Embedding API 密钥，生成向量和语义检索前需要补齐。", error=False)
+            self._set_status("提示：尚未填写 Embedding API 密钥，生成向量和代码问答前需要补齐。", error=False)
         elif not all((values["chat/key"], values["chat/url"], values["chat/model"])):
-            self._set_status("提示：Chat 配置不完整，只能使用语义检索，暂时无法生成问答。", error=False)
+            self._set_status("提示：Chat 配置不完整，暂时无法生成带引用的回答；补齐后即可使用“回答并引用”。", error=False)
         else:
             self._set_status("")
         return True

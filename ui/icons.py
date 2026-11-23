@@ -96,6 +96,9 @@ def _pixmap(name: str, color: str, size: int) -> QPixmap:
     elif name == "close":
         painter.drawLine(point(6.5, 6.5), point(17.5, 17.5))
         painter.drawLine(point(17.5, 6.5), point(6.5, 17.5))
+    elif name == "stop":
+        painter.setBrush(QColor(color))
+        painter.drawRoundedRect(_rect(painter, 6, 6, 12, 12, scale), 2.5 * scale, 2.5 * scale)
     elif name == "check":
         painter.drawPolyline([point(5, 12.5), point(10, 17.5), point(19, 7)])
     elif name == "sparkle":

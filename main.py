@@ -1,4 +1,4 @@
-"""代码语义检索工作台主窗口和导入交互。
+"""代码问答工作台主窗口和导入交互。
 
 当前版本已经接入目录和 ZIP 导入、AST 分块、SQLite 查询、向量检索、
 源码定位与带代码引用的问答。
@@ -379,6 +379,7 @@ class CodeLensWindow(QMainWindow):
         self.current_project_id: str | None = None
         self.current_conversation_id: str | None = None
         self._answer_busy = False
+        self._pending_question_created_at: str | None = None
         self._embedding_progress_state = {"total": 0, "reused": 0, "generated": 0, "remaining": 0}
         self.tasks = TaskController(self)
         from ui.update_manager import UpdateManager
@@ -758,8 +759,13 @@ class CodeLensWindow(QMainWindow):
         self.chunk_table.setSortingEnabled(True)
         self.chunk_table.setAlternatingRowColors(True)
         self.chunk_table.verticalHeader().setDefaultSectionSize(26)
-        self.chunk_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.chunk_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header = self.chunk_table.horizontalHeader()
+        # 窄面板下给每列保留可读宽度，宁可横向滚动，也不把表头压成省略号。
+        header.setMinimumSectionSize(80)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        for column, width in ((1, 80), (2, 88), (4, 80), (5, 80), (6, 104), (7, 96)):
+            self.chunk_table.setColumnWidth(column, width)
         self.chunk_table.itemSelectionChanged.connect(self.on_chunk_selected)
         self.chunk_table.horizontalHeader().sectionClicked.connect(self._chunk_header_clicked)
         self._chunk_page_size = 200
@@ -872,7 +878,6 @@ class CodeLensWindow(QMainWindow):
     def _build_chat_panel(self) -> QWidget:
         # 问答区由独立组件实现：气泡消息、Markdown 回答和可点击证据卡片。
         self.chat_panel = ChatPanel()
-        self.chat_panel.search_requested.connect(self.run_semantic_search)
         self.chat_panel.ask_requested.connect(self.ask_question)
         self.chat_panel.clear_requested.connect(self.clear_chat)
         self.chat_panel.evidence_activated.connect(self.on_evidence_activated)
@@ -1588,7 +1593,7 @@ class CodeLensWindow(QMainWindow):
             self.panel_buttons[2].setChecked(True)
             self.chat_panel.input.setPlainText(question)
             self.chat_panel.input.setFocus()
-            self.statusBar().showMessage("示例问题已填入。可修改后点击语义检索，或按 Enter 生成回答。")
+            self.statusBar().showMessage("示例问题已填入。可修改后点击回答并引用，或按 Enter 生成回答。")
         elif action in handlers:
             handlers[action]()
 
@@ -1700,6 +1705,11 @@ class CodeLensWindow(QMainWindow):
         self.statusBar().showMessage(f"向量化已取消，已保存 {generated} 个新向量，已复用 {reused} 个")
 
     def run_semantic_search(self) -> None:
+        """只检索、不生成回答的旧入口。
+
+        问答区已移除“语义检索”按钮，用户统一使用“回答并引用”的完整检索与生成
+        链路；该方法保留给自动化测试和内部调用，不再出现在界面中。
+        """
         if not self.tasks.available:
             return
         question = self.chat_panel.question_text()
@@ -1845,6 +1855,9 @@ class CodeLensWindow(QMainWindow):
             item = QTableWidgetItem(str(record[key]))
             if column == 0:
                 item.setData(Qt.ItemDataRole.UserRole, record["absolute_path"])
+            if column in (0, 3):
+                # 窄面板会省略长路径和长符号名，悬停显示完整内容。
+                item.setToolTip(str(record[key]))
             self.chunk_table.setItem(index, column, item)
         for column, key in ((4, "start_line"), (5, "end_line")):
             item = QTableWidgetItem()
@@ -2029,7 +2042,9 @@ class CodeLensWindow(QMainWindow):
         question = self.chat_panel.question_text()
         if not question:
             return
-        self.chat_panel.add_user(question)
+        # 提问时间在发送时确定，气泡悬停显示与数据库保存使用同一个时间戳。
+        created_at = datetime.now(timezone.utc).isoformat()
+        self.chat_panel.add_user(question, created_at)
         self.chat_panel.clear_question()
         self.chat_panel.scroll_to_bottom()
         if not self.current_project_id or not self.current_version_id:
@@ -2057,6 +2072,7 @@ class CodeLensWindow(QMainWindow):
                     self.model_settings.value("chat/history_char_budget", "6000"),
                 )
         self.statusBar().showMessage("正在检索代码并生成带引用的回答…")
+        self._pending_question_created_at = created_at
         self.tasks.start("answer", lambda token, emit: workflows.answer(
             self.embedding_service, self.vector_service, self.repository, self.chat_service,
             version_id, question, embedding_config, chat_config, token, emit,
@@ -2067,6 +2083,7 @@ class CodeLensWindow(QMainWindow):
         self.statusBar().showMessage("正在生成回答…")
 
     def _answer_cancelled(self, message):
+        self._pending_question_created_at = None
         self.chat_panel.stop_stream()
         self.chat_panel.scroll_to_bottom()
         self.statusBar().showMessage("回答已停止，未保存")
@@ -2078,7 +2095,9 @@ class CodeLensWindow(QMainWindow):
             self._answer_cancelled("任务已停止")
             return
         conversation_id = self.current_conversation_id or str(uuid4())
-        now = datetime.now(timezone.utc).isoformat()
+        # 与提问气泡共用发送时间，历史回放显示的时间与数据库记录一致。
+        now = self._pending_question_created_at or datetime.now(timezone.utc).isoformat()
+        self._pending_question_created_at = None
         reliability = payload.get("reliability")
         no_code_evidence = payload.get("score_mode") == "no_code_evidence"
         level = "不适用" if no_code_evidence else reliability["level"] if reliability else "待核验"
@@ -2143,7 +2162,7 @@ class CodeLensWindow(QMainWindow):
             entry["absolute_path"] = rows_by_chunk.get(item["chunk_id"], {}).get("absolute_path", "")
             items.append(entry)
         self.chat_panel.add_reliability(reliability, payload.get("retrieval_stats", {}),
-                                        payload.get("score_mode", "unverified"), payload["question"], items)
+                                        payload.get("score_mode", "unverified"), items)
         self.chat_panel.add_evidence(items)
         self.chat_panel.scroll_to_bottom()
         if no_code_evidence:
@@ -2160,6 +2179,7 @@ class CodeLensWindow(QMainWindow):
             )
 
     def _answer_failed(self, message: str) -> None:
+        self._pending_question_created_at = None
         self.chat_panel.fail_stream(message)
         self.chat_panel.scroll_to_bottom()
         self.statusBar().showMessage("回答未完成，未保存；可重新提问")
@@ -2211,11 +2231,12 @@ class CodeLensWindow(QMainWindow):
             QMessageBox.information(self, "历史问答为空", "这条会话没有可显示的消息，可能已被清理。")
             self._refresh_conversation_menu()
 
-    def _start_new_conversation(self) -> None:
+    def _start_new_conversation(self, message: str = "") -> None:
         """开始一段新会话；已经保存的会话保留在历史入口里。"""
         self.current_conversation_id = None
-        self.chat_panel.reset_hint("对话已清空。提问后将基于检索到的代码块生成带引用的回答。",
-                                   project_ready=bool(self.current_version_id))
+        self.chat_panel.reset_hint(
+            message or "对话已清空。提问后将基于检索到的代码块生成带引用的回答。",
+            project_ready=bool(self.current_version_id))
         self._refresh_conversation_menu()
 
     def _ensure_conversation(self) -> None:
@@ -2226,9 +2247,69 @@ class CodeLensWindow(QMainWindow):
                                             datetime.now(timezone.utc).isoformat(), self.current_version_id)
 
     def clear_chat(self) -> None:
+        """删除当前会话在数据库中的消息、引用与评估记录，再清空界面。
+
+        删除范围只限当前会话；提示中说明影响范围，失败时回滚并保留原数据，
+        不会出现“界面已清空、重启后又回来”的假清空。
+        """
+        if self.tasks.busy:
+            # 生成中的迟到结果可能重新写入数据：先停止，等线程退出后再清空。
+            if self.tasks.kind == "answer":
+                self.cancel_current_task()
+                self.statusBar().showMessage("正在停止回答，停止完成后再清空对话")
+            else:
+                self.statusBar().showMessage("请等待当前任务结束后再清空对话")
+            return
         if not self.tasks.available:
             return
-        self._start_new_conversation()
+        conversation_id = self.current_conversation_id
+        if not conversation_id:
+            self._start_new_conversation("对话已清空。当前没有已保存的会话需要删除。")
+            self.statusBar().showMessage("对话已清空")
+            return
+        owner = self.repository.conversation_owner(conversation_id)
+        if owner is None:
+            # 会话已不存在（例如被其他方式清理）：只刷新界面，不触碰其他历史。
+            self._start_new_conversation("对话已清空。原会话记录已不存在。")
+            self.statusBar().showMessage("原会话已不存在，已刷新对话区")
+            return
+        if (owner.get("project_id") != self.current_project_id
+                or owner.get("version_id") != self.current_version_id):
+            QMessageBox.warning(
+                self, "无法清空对话",
+                "当前会话不属于正在打开的项目版本。为避免误删其他项目或版本的历史，"
+                "本次没有删除任何数据。")
+            return
+        conversations, _unlinked = self._conversation_entries()
+        message_count = next(
+            (int(entry.get("message_count") or 0) for entry in conversations
+             if str(entry.get("conversation_id")) == conversation_id), 0)
+        reply = QMessageBox.question(
+            self, "清空对话",
+            f"将删除当前会话的 {message_count} 条消息，以及这些消息的引用、证据评分和"
+            "评估记录。\n当前项目版本的其他会话，以及其他项目或版本的历史都不会受影响；"
+            "删除后无法恢复。\n\n是否继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            self.statusBar().showMessage("已取消清空对话，数据保持不变")
+            return
+        try:
+            counts = self.repository.delete_conversation(
+                conversation_id, self.current_project_id, self.current_version_id)
+        except Exception as exc:
+            # 数据库事务已回滚，界面保持原样，不能假装已经清空。
+            QMessageBox.critical(
+                self, "清空对话失败",
+                f"删除未完成，数据库已回滚，原会话保持不变。\n{type(exc).__name__}: {exc}")
+            self.statusBar().showMessage("清空对话失败，数据保持不变")
+            return
+        self._start_new_conversation(
+            f"对话已清空：已删除当前会话的 {counts.get('messages', 0)} 条消息、"
+            f"{counts.get('evidences', 0)} 条引用及相关评分与评估记录。其他会话仍然保留。")
+        self.statusBar().showMessage(
+            f"已清空当前会话：删除 {counts.get('messages', 0)} 条消息、"
+            f"{counts.get('evidences', 0)} 条引用；其他会话未受影响")
 
 
 

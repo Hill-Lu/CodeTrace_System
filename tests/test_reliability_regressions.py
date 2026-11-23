@@ -291,7 +291,7 @@ class ReliabilityRegressions(unittest.TestCase):
         panel.evidence_activated.connect(emitted.append)
         for name in ("old.py", "new.py"):
             panel.add_assistant("回答")
-            panel.add_reliability(result, {"final_evidence": 1}, "full", "问题", [{
+            panel.add_reliability(result, {"final_evidence": 1}, "full", [{
                 "number": 1, "path": name, "symbol": "run", "absolute_path": name,
                 "start_line": 1, "end_line": 2, "evidence_role": "direct", "reason": "函数声明"}])
         links = panel.findChildren(QLabel, "evidenceLinks")
