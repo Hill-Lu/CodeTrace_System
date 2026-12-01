@@ -169,8 +169,9 @@ class EvidenceAssessmentService:
                 "truncated": excerpt.truncated, "content": excerpt.content}
 
     async def assess_batches(self, question: str, plan: QueryPlan, rows: list,
-                             config: dict, token=None, emit=None) -> tuple[dict, dict]:
-        """先安全分批；上下文超限时只拆当前批次，不重复已完成批次。"""
+                             config: dict, token=None, emit=None,
+                             concurrency: int = 3) -> tuple[dict, dict]:
+        """先安全分批并小并发执行；上下文超限时只拆当前批次，不重复已完成批次。"""
         candidates = list({row["chunk_id"]: self._candidate(row, question) for row in rows}.values())
         connection_hash = hashlib.sha256(config["base_url"].strip().lower().encode()).hexdigest()
         profile = self.repository.get_runtime_profile(connection_hash, config["model"]) if self.repository else None
@@ -191,13 +192,40 @@ class EvidenceAssessmentService:
         assessed: dict[str, dict] = {}
         stats = {"run_id": str(uuid4()), "batches": total, "evaluated": 0, "failed": 0,
                  "overflow_retries": 0, "supplement_batches": 0, "supplement_recovered": 0}
-        for number, batch in enumerate(batches, 1):
-            if token:
-                token.check()
-            if emit:
-                emit("stage", f"分批评估证据 · 第 {number}/{total} 批")
-            await self._assess_batch(question, plan, batch, config, assessed, stats, token,
-                                     batch_id=str(number), emit=emit)
+        limit = max(1, int(concurrency))
+        if total <= 1 or limit == 1:
+            for number, batch in enumerate(batches, 1):
+                if token:
+                    token.check()
+                if emit:
+                    emit("stage", f"分批评估证据 · 第 {number}/{total} 批")
+                await self._assess_batch(question, plan, batch, config, assessed, stats, token,
+                                         batch_id=str(number), emit=emit)
+        else:
+            semaphore = asyncio.Semaphore(limit)
+            completed = 0
+
+            async def run_batch(number: int, batch: list[dict]) -> None:
+                nonlocal completed
+                async with semaphore:
+                    if token:
+                        token.check()
+                    if emit:
+                        emit("stage", f"分批评估证据 · 第 {number}/{total} 批")
+                    await self._assess_batch(question, plan, batch, config, assessed, stats, token,
+                                             batch_id=str(number), emit=emit)
+                    completed += 1
+                    if emit:
+                        emit("stage", f"分批评估证据 · 已完成 {completed}/{total} 批")
+
+            tasks = [asyncio.create_task(run_batch(number, batch)) for number, batch in enumerate(batches, 1)]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
         stats["evaluated"] = len(assessed)
         stats["failed"] = len(candidates) - len(assessed)
         if self.repository and assessed:

@@ -111,7 +111,11 @@ CREATE INDEX IF NOT EXISTS idx_chunks_symbol ON code_chunks(symbol_name);
 CREATE INDEX IF NOT EXISTS idx_chunks_parent ON code_chunks(parent_symbol);
 CREATE INDEX IF NOT EXISTS idx_files_version_path ON files(version_id, relative_path);
 CREATE INDEX IF NOT EXISTS idx_relations_source ON symbol_relations(version_id, source_chunk_id);
+CREATE INDEX IF NOT EXISTS idx_relations_target ON symbol_relations(version_id, target_chunk_id);
 CREATE INDEX IF NOT EXISTS idx_embedding_cache_lookup ON embedding_cache(embedding_input_hash, model, dimensions, text_version);
+CREATE INDEX IF NOT EXISTS idx_embeddings_row ON embeddings(index_id, vector_row);
+CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_evidences_message ON evidences(message_id);
 """
 
 class Repository:
@@ -119,6 +123,7 @@ class Repository:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as conn:
+            self._configure_wal(conn)
             from app.updates.release import SCHEMA_VERSION
             if conn.execute("PRAGMA user_version").fetchone()[0] > SCHEMA_VERSION:
                 raise RuntimeError("数据库由更新版本创建，请使用兼容的新版本程序")
@@ -126,6 +131,7 @@ class Repository:
             self._migrate_chunk_modes(conn)
             conn.execute("INSERT OR IGNORE INTO project_history(project_id) SELECT project_id FROM projects")
             self._migrate_conversation_versions(conn)
+            self._migrate_message_turn_ids(conn)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(vector_indexes)")}
             if "text_version" not in columns:
                 conn.execute("ALTER TABLE vector_indexes ADD COLUMN text_version INTEGER NOT NULL DEFAULT 0")
@@ -187,6 +193,7 @@ class Repository:
         """
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
         if "version_id" in columns:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_conversations_proj_ver ON conversations(project_id, version_id)")
             return
         conn.execute("ALTER TABLE conversations ADD COLUMN version_id TEXT")
         if "updated_at" not in columns:
@@ -202,13 +209,32 @@ class Repository:
         updates = [(row["version_id"], row["conversation_id"]) for row in rows if row["version_count"] == 1]
         if updates:
             conn.executemany("UPDATE conversations SET version_id=? WHERE conversation_id=?", updates)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_conversations_proj_ver ON conversations(project_id, version_id)")
+
+    def _configure_wal(self, conn: sqlite3.Connection) -> None:
+        """磁盘数据库启用 WAL 日志模式，提升后台写入与界面并发读取的稳定性。"""
+        if str(self.db_path) == ":memory:":
+            return
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.OperationalError:
+            pass
+
+    @staticmethod
+    def _migrate_message_turn_ids(conn: sqlite3.Connection) -> None:
+        """为旧库 messages 表原地补齐 turn_id 列与索引，不破坏已有会话记录。"""
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
+        if "turn_id" not in columns:
+            conn.execute("ALTER TABLE messages ADD COLUMN turn_id TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_turn ON messages(conversation_id, turn_id)")
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
-        # 每次连接都开启外键约束，保证版本、文件和代码块不会产生孤儿记录。
+        # 每次连接都开启外键约束和忙等待超时，保证并发安全且无孤儿记录。
         # 使用上下文管理器确保 Windows 下数据库文件及时释放。
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")
         try:
             yield conn
@@ -242,20 +268,31 @@ class Repository:
                                 " ORDER BY created_at, failure_id", params).fetchall()
 
     def load_model_settings(self) -> dict[str, str]:
-        from .model_settings import MODEL_KEYS
+        from .model_settings import MODEL_KEYS, SECRET_MODEL_KEYS
+        from .secret_store import unprotect_secret
         with self.connection() as conn:
-            return {row["key"]: row["value"] for row in conn.execute(
-                "SELECT key, value FROM settings") if row["key"] in MODEL_KEYS}
+            result = {}
+            for row in conn.execute("SELECT key, value FROM settings"):
+                key = row["key"]
+                if key in MODEL_KEYS:
+                    value = row["value"]
+                    result[key] = unprotect_secret(value) if key in SECRET_MODEL_KEYS else value
+            return result
 
     def save_model_settings(self, values: dict[str, str]) -> None:
-        from .model_settings import MODEL_KEYS
+        from .model_settings import MODEL_KEYS, SECRET_MODEL_KEYS
+        from .secret_store import protect_secret
         if set(values) - set(MODEL_KEYS):
             raise ValueError("未知的模型配置字段")
+        encoded = [
+            (key, protect_secret(str(value)) if key in SECRET_MODEL_KEYS else str(value))
+            for key, value in values.items()
+        ]
         with self.connection() as conn:
             conn.executemany(
                 "INSERT INTO settings(key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [(key, str(value)) for key, value in values.items()],
+                encoded,
             )
 
     def find_project(self, source_path: str, source_type: str):
@@ -427,6 +464,24 @@ class Repository:
     def embedding_by_row(self, index_id: str, vector_row: int):
         with self.connection() as conn:
             return conn.execute("SELECT * FROM embeddings WHERE index_id=? AND vector_row=?", (index_id, vector_row)).fetchone()
+
+    def embeddings_by_rows(self, index_id: str, vector_rows: Iterable[int], batch_size: int = 400) -> dict[int, sqlite3.Row]:
+        """单连接批量查回向量行号对应的代码块映射，避免逐行 N+1 建连。"""
+        unique_rows = list(dict.fromkeys(int(row) for row in vector_rows))
+        if not unique_rows:
+            return {}
+        found: dict[int, sqlite3.Row] = {}
+        with self.connection() as conn:
+            for start in range(0, len(unique_rows), batch_size):
+                batch = unique_rows[start:start + batch_size]
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT * FROM embeddings WHERE index_id=? AND vector_row IN ({placeholders})",
+                    [index_id, *batch],
+                ).fetchall()
+                for row in rows:
+                    found[int(row["vector_row"])] = row
+        return found
 
     def update_vector_index_path(self, index_id: str, path: str) -> None:
         with self.connection() as conn:
@@ -651,6 +706,7 @@ class Repository:
         # 会话必须绑定到回答所依据的版本；调用方未显式给出时沿用评估记录中的版本。
         version_id = version_id or (assessment or {}).get("version_id")
         answer_id = str(uuid4())
+        turn_id = str(uuid4())
         with self.connection() as conn:
             # 已存在的会话只刷新活跃时间，不改写它已有的项目和版本归属。
             conn.execute(
@@ -659,10 +715,10 @@ class Repository:
                 "ON CONFLICT(conversation_id) DO UPDATE SET updated_at=excluded.updated_at",
                 (conversation_id, project_id, version_id, created_at, created_at))
             conn.executemany(
-                "INSERT INTO messages (message_id, conversation_id, role, content, created_at) "
-                "VALUES (?, ?, ?, ?, ?)", [
-                (question_message_id or str(uuid4()), conversation_id, "user", question, created_at),
-                (answer_id, conversation_id, "assistant", answer, created_at),
+                "INSERT INTO messages (message_id, conversation_id, role, content, created_at, turn_id) "
+                "VALUES (?, ?, ?, ?, ?, ?)", [
+                (question_message_id or str(uuid4()), conversation_id, "user", question, created_at, turn_id),
+                (answer_id, conversation_id, "assistant", answer, created_at, turn_id),
             ])
             conn.executemany("INSERT INTO evidences VALUES (?, ?, ?, ?)", [
                 (str(uuid4()), answer_id, item["chunk_id"],
@@ -866,15 +922,22 @@ class Repository:
             if owner is None or (owner["project_id"], owner["version_id"]) != (project_id, version_id):
                 raise ValueError("会话不属于当前项目版本")
             question = conn.execute(
-                "SELECT created_at FROM messages WHERE conversation_id=? AND message_id=? AND role='user'",
+                "SELECT created_at, turn_id FROM messages WHERE conversation_id=? AND message_id=? AND role='user'",
                 (conversation_id, question_id),
             ).fetchone()
             if question is None:
                 raise ValueError("找不到要删除的已保存提问")
-            pair = conn.execute(
-                "SELECT message_id, role FROM messages WHERE conversation_id=? AND created_at=? ORDER BY rowid",
-                (conversation_id, question["created_at"]),
-            ).fetchall()
+            if question["turn_id"]:
+                pair = conn.execute(
+                    "SELECT message_id, role FROM messages WHERE conversation_id=? AND turn_id=? ORDER BY rowid",
+                    (conversation_id, question["turn_id"]),
+                ).fetchall()
+            else:
+                # 兼容旧库中没有 turn_id 的历史记录，沿用同时间戳配对逻辑。
+                pair = conn.execute(
+                    "SELECT message_id, role FROM messages WHERE conversation_id=? AND created_at=? ORDER BY rowid",
+                    (conversation_id, question["created_at"]),
+                ).fetchall()
             if (len(pair) != 2 or pair[0]["message_id"] != question_id
                     or pair[1]["role"] != "assistant"):
                 raise ValueError("无法安全识别这条历史提问对应的回答")

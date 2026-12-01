@@ -6,7 +6,8 @@ import time
 import asyncio
 import json
 import re
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from html import escape
 from threading import Lock
 from typing import Any, Callable, Iterator
@@ -135,7 +136,44 @@ class ChatService:
         self.async_client_factory = async_client_factory
         self.retries = max(0, retries)
         self._metrics_lock = Lock()
+        self._session_state: ContextVar[dict[str, Any] | None] = ContextVar(
+            f"chat_session_{id(self)}", default=None,
+        )
         self.reset_request_metrics()
+
+    @asynccontextmanager
+    async def async_session(self, config: dict | None):
+        """在单次问答生命周期内按需懒加载并复用同一个 AsyncOpenAI 连接池，退出时统一关闭。"""
+        api_key = str((config or {}).get("api_key") or "")
+        base_url = str((config or {}).get("base_url") or "")
+        if not api_key.strip() or not base_url.strip():
+            yield
+            return
+        state: dict[str, Any] = {"api_key": api_key, "base_url": base_url, "client": None}
+        token = self._session_state.set(state)
+        try:
+            yield state
+        finally:
+            self._session_state.reset(token)
+            if state["client"] is not None:
+                with suppress(Exception):
+                    await state["client"].close()
+
+    def _acquire_async_client(self, api_key: str, base_url: str) -> tuple[Any, bool]:
+        state = self._session_state.get()
+        if state is not None and state["api_key"] == api_key and state["base_url"] == base_url:
+            if state["client"] is None:
+                factory = self.async_client_factory
+                if factory is None:
+                    from openai import AsyncOpenAI
+                    factory = AsyncOpenAI
+                state["client"] = factory(api_key=api_key, base_url=base_url, timeout=90.0, max_retries=0)
+            return state["client"], False
+        factory = self.async_client_factory
+        if factory is None:
+            from openai import AsyncOpenAI
+            factory = AsyncOpenAI
+        return factory(api_key=api_key, base_url=base_url, timeout=90.0, max_retries=0), True
 
     def reset_request_metrics(self) -> None:
         """Start a new in-memory request measurement window; never stores prompt text."""
@@ -184,10 +222,7 @@ class ChatService:
 
     async def json_completion(self, system: str, payload: dict, config: dict) -> str:
         """执行非流式结构化请求。异常只暴露类型，避免把密钥写入界面或日志。"""
-        from openai import AsyncOpenAI
-        factory = self.async_client_factory or AsyncOpenAI
-        client = factory(api_key=config["api_key"], base_url=config["base_url"],
-                         timeout=90.0, max_retries=0)
+        client, owns_client = self._acquire_async_client(config["api_key"], config["base_url"])
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
         started = self._begin_request(messages)
@@ -204,86 +239,8 @@ class ChatService:
             return content
         finally:
             self._finish_request(started, len(content), response)
-            await client.close()
-
-    @staticmethod
-    def _analysis_messages(question: str, context: str, api_key: str, base_url: str, model: str) -> list[dict]:
-        if not all((question.strip(), context.strip(), api_key.strip(), base_url.strip(), model.strip())):
-            raise ValueError("请先配置 Chat API，并确保检索到了代码证据")
-        return [
-            {"role": "system", "content": (
-                "你是代码证据评审器。只能分析用户提供的代码块，不能创建新代码块。"
-                "请逐块判断其是否真正回答问题，并返回严格 JSON，不要 Markdown。"
-                "JSON 必须包含 items 数组；每项字段为 block_id、ai_score（0 到 1）、"
-                "display、reason、evidence_points 数组和 limitations。"
-                "只能使用给出的 block_id；无关块必须 display=false。"
-            )},
-            {"role": "user", "content": f"问题：{question}\n\n候选代码块：\n{context}"},
-        ]
-
-    @staticmethod
-    def _parse_analysis(content: str, valid_ids: set[str], aliases: dict[str, str] | None = None) -> list[dict[str, Any]]:
-        text = content.strip()
-        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S).strip()
-        data = json.loads(text)
-        items = data.get("items") if isinstance(data, dict) else data
-        if not isinstance(items, list):
-            raise ValueError("AI 证据评分格式错误")
-        result = []
-        seen = set()
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            raw_block_id = str(item.get("block_id", "")).strip()
-            # 模型有时会返回“1”“证据 1”或“[证据 1]”，而不是上下文中的 UUID。
-            # 只允许映射到本次请求中按相同顺序提供的候选块，避免接受模型编造的 ID。
-            block_id = (aliases or {}).get(raw_block_id, raw_block_id)
-            if block_id not in valid_ids or block_id in seen:
-                continue
-            score = float(item.get("ai_score"))
-            if not 0 <= score <= 1:
-                raise ValueError("AI 证据评分必须在 0 到 1 之间")
-            seen.add(block_id)
-            result.append({
-                "block_id": block_id,
-                "ai_score": score,
-                "display": bool(item.get("display", True)),
-                "reason": str(item.get("reason", "")),
-                "evidence_points": item.get("evidence_points", []) if isinstance(item.get("evidence_points", []), list) else [],
-                "limitations": str(item.get("limitations", "")),
-            })
-        return result
-
-    async def analyze_evidence(self, question: str, context: str, block_ids: list[str],
-                               api_key: str, base_url: str, model: str) -> list[dict[str, Any]]:
-        """让 AI 对固定候选块评分；响应必须经过 block_id 和分数校验。"""
-        # 测试替身通常只实现流式文本接口；避免把分析请求误计入流式资源生命周期。
-        # 真实运行使用默认 AsyncOpenAI，仍会执行完整的证据评分请求。
-        if self.async_client_factory is not None:
-            raise RuntimeError("自定义 Chat 客户端未声明支持证据评分")
-        from openai import AsyncOpenAI
-        factory = self.async_client_factory or AsyncOpenAI
-        client = factory(api_key=api_key, base_url=base_url, timeout=90.0, max_retries=0)
-        messages = self._analysis_messages(question, context, api_key, base_url, model)
-        started = self._begin_request(messages)
-        response = None
-        content = ""
-        try:
-            response = await client.chat.completions.create(
-                model=model, messages=messages,
-                temperature=0.0,
-            )
-            content = response.choices[0].message.content or ""
-            if not content:
-                raise ValueError("AI 未返回证据评分")
-            aliases = {}
-            for number, block_id in enumerate(block_ids, 1):
-                for alias in (str(number), f"证据 {number}", f"[证据 {number}]", f"证据{number}"):
-                    aliases[alias] = block_id
-            return self._parse_analysis(content, set(block_ids), aliases)
-        finally:
-            self._finish_request(started, len(content), response)
-            await client.close()
+            if owns_client:
+                await client.close()
 
     @staticmethod
     def _messages(question: str, context: str, api_key: str, base_url: str, model: str,
@@ -405,10 +362,8 @@ class ChatService:
     async def astream_answer(self, question, context, api_key, base_url, model,
                              conversation_context=""):
         """可被 asyncio 取消的流；取消不重试，响应与客户端在所属线程释放。"""
-        from openai import AsyncOpenAI
         messages = self._messages(question, context, api_key, base_url, model, conversation_context)
-        factory = self.async_client_factory or AsyncOpenAI
-        client = factory(api_key=api_key, base_url=base_url, timeout=90.0, max_retries=0)
+        client, owns_client = self._acquire_async_client(api_key, base_url)
         try:
             for attempt in range(self.retries + 1):
                 stream = None
@@ -463,4 +418,5 @@ class ChatService:
                     self._finish_request(started, output_chars, last_usage)
                 await asyncio.sleep(0.8 * (attempt + 1))
         finally:
-            await client.close()
+            if owns_client:
+                await client.close()

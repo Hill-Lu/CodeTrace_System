@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from datetime import datetime, timezone
+from typing import Any
 from uuid import uuid4
 
 from tree_sitter import Parser
@@ -13,7 +14,8 @@ from app.models import STRUCTURED_CHUNK_MODE
 from app.projects.parser_service import GRAMMARS
 
 
-def extract_symbol_relations(version_id: str, files: list, chunks: list) -> list[tuple]:
+def extract_symbol_relations(version_id: str, files: list, chunks: list,
+                             parsed_trees: dict[str, Any] | None = None) -> list[tuple]:
     by_file = defaultdict(list)
     by_symbol = defaultdict(list)
     for chunk in chunks:
@@ -28,7 +30,9 @@ def extract_symbol_relations(version_id: str, files: list, chunks: list) -> list
         if not file.content or file.language not in GRAMMARS or not by_file[file.file_id]:
             continue
         source = file.content.encode("utf-8")
-        root = Parser(GRAMMARS[file.language]).parse(source).root_node
+        root = parsed_trees.get(file.file_id) if parsed_trees is not None else None
+        if root is None:
+            root = Parser(GRAMMARS[file.language]).parse(source).root_node
         if root.has_error:
             continue
         stack = [root]

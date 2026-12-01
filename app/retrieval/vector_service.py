@@ -140,13 +140,19 @@ class VectorService:
                 faiss = None
             if faiss is not None:
                 index = faiss.IndexFlatIP(dimensions)
+                batch: list[list[float]] = []
                 for chunk_id, chunk_hash, vector in items:
                     if token:
                         token.check()
                     if len(vector) != dimensions:
                         raise ValueError("Embedding 向量维度与配置不一致")
-                    index.add(np.asarray([_normalize(vector)], dtype="float32"))
+                    batch.append(_normalize(vector))
                     metadata.append((chunk_id, chunk_hash))
+                    if len(batch) >= 512:
+                        index.add(np.asarray(batch, dtype="float32"))
+                        batch.clear()
+                if batch:
+                    index.add(np.asarray(batch, dtype="float32"))
                 _write_faiss_index(index, staged_faiss)
                 staged, index_path = staged_faiss, faiss_path
             else:
@@ -193,22 +199,33 @@ class VectorService:
             staged_faiss.unlink(missing_ok=True)
             staged_json.unlink(missing_ok=True)
 
-    def search(self, version_id: str, query_vector: list[float], top_k: int = 8, model: str = "text-embedding-v4", dimensions: int = 1024) -> list[SearchResult]:
+    def search_batch(self, version_id: str, query_vectors: list[list[float]], top_k: int = 8,
+                     model: str = "text-embedding-v4", dimensions: int = 1024) -> list[list[SearchResult]]:
+        """一次加载索引并批量检索多个查询向量，单次 SQLite 批量查回映射，消除 N+1。"""
+        if not query_vectors:
+            return []
         index = self.repository.find_ready_vector_index(version_id, model, dimensions)
         if not index:
             if self.repository.find_outdated_vector_index(version_id, model, dimensions):
                 raise ValueError("旧索引可能缺少源码内容，请先点击“生成向量”重新生成当前版本索引。")
             raise ValueError("当前版本尚未生成向量，请先点击“生成向量”。")
-        query = _normalize(query_vector)
+        queries = [_normalize(vector) for vector in query_vectors]
         path = Path(index["index_path"])
-        scores: list[tuple[int, float]]
+        batch_scores: list[list[tuple[int, float]]]
         if path.suffix == ".faiss":
             try:
                 import faiss
                 import numpy as np
                 loaded = _read_faiss_index(path)
-                values, rows = loaded.search(np.asarray([query], dtype="float32"), min(top_k, loaded.ntotal))
-                scores = [(int(row), float(score)) for row, score in zip(rows[0], values[0]) if int(row) >= 0]
+                limit = min(top_k, loaded.ntotal)
+                if limit <= 0:
+                    batch_scores = [[] for _ in queries]
+                else:
+                    values, rows = loaded.search(np.asarray(queries, dtype="float32"), limit)
+                    batch_scores = [
+                        [(int(row), float(score)) for row, score in zip(query_rows, query_values) if int(row) >= 0]
+                        for query_rows, query_values in zip(rows, values)
+                    ]
             except (ImportError, RuntimeError, OSError) as exc:
                 raise RuntimeError(f"无法加载 FAISS 索引：{type(exc).__name__}") from exc
         else:
@@ -228,14 +245,35 @@ class VectorService:
             matrix = np.load(path, mmap_mode="r")
             if matrix.ndim != 2 or matrix.shape[1] != dimensions:
                 raise ValueError("向量索引维度不匹配，请重新生成向量")
-            query_array = np.asarray(query, dtype="float32")
-            scores = []
+            query_matrix = np.asarray(queries, dtype="float32")
+            accumulated: list[list[tuple[int, float]]] = [[] for _ in queries]
             for start in range(0, len(matrix), 8192):
-                values = np.matmul(matrix[start:start + 8192], query_array)
-                count = min(top_k, len(values))
-                if count:
-                    selected = np.argpartition(values, -count)[-count:]
-                    scores.extend((start + int(row), float(values[row])) for row in selected)
-            scores.sort(key=lambda item: item[1], reverse=True)
-            scores = scores[:top_k]
-        return [SearchResult(row["chunk_id"], score, vector_row) for vector_row, score in scores for row in [self.repository.embedding_by_row(index["index_id"], vector_row)] if row]
+                block_scores = np.matmul(matrix[start:start + 8192], query_matrix.T)
+                count = min(top_k, len(block_scores))
+                if not count:
+                    continue
+                for q_idx in range(len(queries)):
+                    col = block_scores[:, q_idx]
+                    selected = np.argpartition(col, -count)[-count:]
+                    accumulated[q_idx].extend((start + int(row), float(col[row])) for row in selected)
+            batch_scores = []
+            for scores in accumulated:
+                scores.sort(key=lambda item: item[1], reverse=True)
+                batch_scores.append(scores[:top_k])
+        all_rows = [vector_row for scores in batch_scores for vector_row, _score in scores]
+        if hasattr(self.repository, "embeddings_by_rows"):
+            row_map = self.repository.embeddings_by_rows(index["index_id"], all_rows)
+        else:
+            row_map = {}
+            for vector_row in dict.fromkeys(all_rows):
+                found = self.repository.embedding_by_row(index["index_id"], vector_row)
+                if found:
+                    row_map[vector_row] = found
+        return [
+            [SearchResult(row_map[vector_row]["chunk_id"], score, vector_row)
+             for vector_row, score in scores if vector_row in row_map]
+            for scores in batch_scores
+        ]
+
+    def search(self, version_id: str, query_vector: list[float], top_k: int = 8, model: str = "text-embedding-v4", dimensions: int = 1024) -> list[SearchResult]:
+        return self.search_batch(version_id, [query_vector], top_k, model, dimensions)[0]

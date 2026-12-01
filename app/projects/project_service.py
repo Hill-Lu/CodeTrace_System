@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import shutil
 import zipfile
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ from app.retrieval.relation_service import extract_symbol_relations
 MAX_ZIP_FILES = 10000
 MAX_ZIP_BYTES = 512 * 1024 * 1024
 PARSER_VERSION = "ast-v6-conservative-relations"
+logger = logging.getLogger(__name__)
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -49,9 +51,10 @@ class ProjectService:
             marker = target / ".extract_complete"
             missing_workspace = False
             if project and marker.exists():
+                resolved_target = target.resolve()
                 for version in self.repository.list_versions(project_id):
                     old_workspace = Path(version["workspace_path"])
-                    if not old_workspace.is_relative_to(target):
+                    if not old_workspace.is_relative_to(resolved_target):
                         continue
                     try:
                         if not old_workspace.is_dir():
@@ -101,12 +104,17 @@ class ProjectService:
         self.repository.create_version(version)
         try:
             chunks, failed = [], 0
+            parsed_trees = {}
             for index, file in enumerate(files, 1):
                 file.version_id = version.version_id
                 if file.parse_status == "failed":
                     failed += 1
                 else:
-                    try: chunks.extend(self.parser_service.parse_file(file))
+                    try:
+                        file_chunks, root_node = self.parser_service.parse_file_with_tree(file)
+                        chunks.extend(file_chunks)
+                        if root_node is not None:
+                            parsed_trees[file.file_id] = root_node
                     except Exception as exc:
                         file.parse_status, file.error_message = "failed", str(exc); failed += 1
                 if self.progress: self.progress(f"解析代码，已生成 {len(chunks)} 个代码块", index, len(files))
@@ -115,9 +123,13 @@ class ProjectService:
             # 关系属于检索增强数据；抽取异常不影响已经提交的 AST 文件版本。
             try:
                 self.repository.save_symbol_relations(
-                    version.version_id, extract_symbol_relations(version.version_id, files, chunks))
-            except Exception:
-                pass
+                    version.version_id,
+                    extract_symbol_relations(version.version_id, files, chunks, parsed_trees=parsed_trees),
+                )
+            except Exception as exc:
+                logger.warning("symbol relation extraction skipped: %s", type(exc).__name__)
+            finally:
+                parsed_trees.clear()
             version.status, version.file_count, version.chunk_count = "ready", len(files), len(chunks)
             version.skipped_count, version.failed_count = skipped, failed
             return version

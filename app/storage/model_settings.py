@@ -6,6 +6,7 @@ MODEL_KEYS = (
     "chat/history_enabled",
     "chat/history_turns", "chat/history_char_budget",
 )
+SECRET_MODEL_KEYS = frozenset({"chat/key", "embedding/key"})
 FIXED_EMBEDDING = {
     "embedding/model": "text-embedding-v4",
     "embedding/dimensions": "1024",

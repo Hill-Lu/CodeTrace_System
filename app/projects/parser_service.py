@@ -56,9 +56,14 @@ class ParserService:
     """统一封装五种 Tree-sitter grammar 的符号提取规则。"""
 
     def parse_file(self, file: FileRecord) -> list[CodeChunk]:
+        chunks, _root = self.parse_file_with_tree(file)
+        return chunks
+
+    def parse_file_with_tree(self, file: FileRecord) -> tuple[list[CodeChunk], Any | None]:
+        """解析源码并返回代码块与语法树根节点，便于后续符号关系抽取复用单次解析结果。"""
         # AST 解析失败时不丢弃源码，而是切换为固定行数后备分块。
         if file.content is None or not file.content.strip():
-            return []
+            return [], None
         source = file.content.encode("utf-8")
         try:
             tree = Parser(GRAMMARS[file.language]).parse(source)
@@ -93,7 +98,7 @@ class ParserService:
 
             walk(tree.root_node)
             if not found:
-                return self._fixed_chunks(file)
+                return self._fixed_chunks(file), None
 
             chunks: list[CodeChunk] = []
             for index, (range_node, _node, category, symbol, parent) in enumerate(found):
@@ -104,11 +109,11 @@ class ParserService:
                                           range_node.start_point.column, range_node.end_point.column, content,
                                           STRUCTURED_CHUNK_MODE))
             file.parse_status = "parsed"
-            return chunks
+            return chunks, tree.root_node
         except (KeyError, ValueError, RuntimeError) as exc:
             file.parse_status = "fallback"
             file.error_message = str(exc)
-            return self._fixed_chunks(file)
+            return self._fixed_chunks(file), None
 
     @staticmethod
     def _callable_value(node: Any) -> Any | None:

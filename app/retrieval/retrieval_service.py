@@ -39,11 +39,20 @@ class RetrievalService:
         scores: dict[str, float] = {}
         sources: dict[str, set[str]] = defaultdict(set)
         per_query = limit
-        for query_index, query_vector in enumerate(query_vectors):
+        if getattr(type(self.vectors), "search_batch", None) is not None:
             if token:
                 token.check()
-            for item in self.vectors.search(version_id, query_vector, per_query,
-                                            config["model"], int(config["dimensions"])):
+            all_hits = self.vectors.search_batch(
+                version_id, query_vectors, per_query, config["model"], int(config["dimensions"]))
+        else:
+            all_hits = []
+            for query_vector in query_vectors:
+                if token:
+                    token.check()
+                all_hits.append(self.vectors.search(
+                    version_id, query_vector, per_query, config["model"], int(config["dimensions"])))
+        for query_index, hits in enumerate(all_hits):
+            for item in hits:
                 scores[item.chunk_id] = max(scores.get(item.chunk_id, 0.0), _normalized(item.score))
                 sources[item.chunk_id].add("vector")
                 if query_index and query_index <= len(plan.aspects):
