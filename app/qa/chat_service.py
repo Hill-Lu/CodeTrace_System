@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from html import escape
 from threading import Lock
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
 
@@ -26,6 +27,88 @@ def _context_overflow(exc: Exception) -> bool:
     return any(part in message for part in ("context length exceeded", "prompt too long",
                "maximum context length", "context_length_exceeded", "input is too long",
                "tokens exceed", "token limit", "too many tokens", "maximum input", "exceed context"))
+
+
+_USAGE_TRAILER_TIMEOUT = 2.0
+
+
+def _token_count(value: Any) -> int | None:
+    """Validate optional API token counts without letting malformed telemetry fail a turn."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) <= 18 and text.isascii() and text.isdigit():
+            try:
+                return int(text)
+            except ValueError:
+                return None
+    return None
+
+
+def _merge_usage(previous: Any, incoming: Any) -> Any:
+    """Merge valid token totals across stream chunks, preserving partial counts as fallback."""
+    if incoming is None:
+        return previous
+    if previous is None:
+        prompt = _token_count(getattr(incoming, "prompt_tokens", None))
+        completion = _token_count(getattr(incoming, "completion_tokens", None))
+        return SimpleNamespace(prompt_tokens=prompt, completion_tokens=completion)
+    prev_prompt = _token_count(getattr(previous, "prompt_tokens", None))
+    prev_completion = _token_count(getattr(previous, "completion_tokens", None))
+    inc_prompt = _token_count(getattr(incoming, "prompt_tokens", None))
+    inc_completion = _token_count(getattr(incoming, "completion_tokens", None))
+    return SimpleNamespace(
+        prompt_tokens=inc_prompt if inc_prompt is not None else prev_prompt,
+        completion_tokens=inc_completion if inc_completion is not None else prev_completion,
+    )
+
+
+def _usage_complete(usage: Any) -> bool:
+    return (
+        usage is not None
+        and _token_count(getattr(usage, "prompt_tokens", None)) is not None
+        and _token_count(getattr(usage, "completion_tokens", None)) is not None
+    )
+
+
+async def _drain_trailing_usage(iterator: Any, state: dict[str, Any]) -> None:
+    async for chunk in iterator:
+        usage = getattr(chunk, "usage", None)
+        if usage is not None:
+            state["usage"] = _merge_usage(state["usage"], usage)
+            state["final_usage"] = _merge_usage(state["final_usage"], usage)
+            if _usage_complete(state["final_usage"]):
+                return
+        # Buffered keepalives can be immediately ready. Let the timer run.
+        await asyncio.sleep(0)
+
+
+def _rejects_stream_options(exc: Exception) -> bool:
+    try:
+        from openai import APIError
+    except ImportError:
+        APIError = ()
+    raw_body = getattr(exc, "body", None)
+    body = raw_body if isinstance(raw_body, dict) else {}
+    raw_error = body.get("error")
+    error = raw_error if isinstance(raw_error, dict) else {}
+    params = [p for p in (getattr(exc, "param", None), body.get("param"), error.get("param")) if p]
+    messages = [m.strip().lower() for m in (
+        raw_body, raw_error, body.get("message"), error.get("message"), getattr(exc, "message", None), str(exc)
+    ) if isinstance(m, str)]
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    is_client_error = isinstance(exc, TypeError) or status in (400, 422)
+    is_sse_api_error = status in (None, 200) and isinstance(exc, APIError)
+    if any(part in {"stream_options", "include_usage"} for p in params for part in str(p).split(".")):
+        return is_client_error or is_sse_api_error
+    if any(re.search(r"\b(?:stream_options|include_usage)\b", m) for m in messages):
+        return is_client_error or is_sse_api_error
+    if not params and any(m in {"unsupported parameter", "unsupported param"} for m in messages):
+        return status in (400, 422) or is_sse_api_error
+    return False
 
 
 def evidence_level(score: float) -> tuple[str, str]:
@@ -136,6 +219,7 @@ class ChatService:
         self.async_client_factory = async_client_factory
         self.retries = max(0, retries)
         self._metrics_lock = Lock()
+        self._unsupported_stream_options: set[tuple[str, str]] = set()
         self._session_state: ContextVar[dict[str, Any] | None] = ContextVar(
             f"chat_session_{id(self)}", default=None,
         )
@@ -211,8 +295,8 @@ class ChatService:
     def _finish_request(self, started: float, output_chars: int = 0, response: Any = None) -> None:
         elapsed_ms = (time.perf_counter() - started) * 1000
         usage = self._usage_of(response)
-        prompt_tokens = getattr(usage, "prompt_tokens", None)
-        completion_tokens = getattr(usage, "completion_tokens", None)
+        prompt_tokens = _token_count(getattr(usage, "prompt_tokens", None))
+        completion_tokens = _token_count(getattr(usage, "completion_tokens", None))
         with self._metrics_lock:
             metrics = self._request_metrics
             metrics["output_chars"] += max(0, int(output_chars))
@@ -376,19 +460,28 @@ class ChatService:
         """可被 asyncio 取消的流；取消不重试，响应与客户端在所属线程释放。"""
         messages = self._messages(question, context, api_key, base_url, model, conversation_context)
         client, owns_client = self._acquire_async_client(api_key, base_url)
+        endpoint_key = (base_url.strip().rstrip("/"), model.strip())
+        with self._metrics_lock:
+            use_stream_options = endpoint_key not in self._unsupported_stream_options
+        request = dict(model=model, messages=messages, temperature=0.2, stream=True)
+        if use_stream_options:
+            request["stream_options"] = {"include_usage": True}
+        used_stream_options_fallback = False
+        attempt = 0
         try:
-            for attempt in range(self.retries + 1):
+            while attempt <= self.retries:
                 stream = None
                 emitted = has_text = completed = False
                 started = self._begin_request(messages)
                 output_chars = 0
                 last_usage = None
+                final_usage = None
                 try:
-                    stream = await client.chat.completions.create(
-                        model=model, messages=messages, temperature=0.2, stream=True,
-                    )
-                    async for chunk in stream:
-                        last_usage = getattr(chunk, "usage", None) or last_usage
+                    stream = await client.chat.completions.create(**request)
+                    iterator = aiter(stream)
+                    async for chunk in iterator:
+                        chunk_usage = getattr(chunk, "usage", None)
+                        last_usage = _merge_usage(last_usage, chunk_usage)
                         for choice in chunk.choices or []:
                             if choice.index != 0:
                                 continue
@@ -406,19 +499,43 @@ class ChatService:
                                                "function_call": "接口返回函数调用，未完成文本回答"}
                                     raise IncompleteAnswerError(reasons.get(choice.finish_reason, "接口未正常结束回答"))
                                 completed = True
+                                final_usage = _merge_usage(None, chunk_usage)
                                 break
                         if completed:
                             break
+                    if completed and "stream_options" in request and not _usage_complete(final_usage):
+                        trailer_state = {"usage": last_usage, "final_usage": final_usage}
+                        try:
+                            with suppress(asyncio.TimeoutError):
+                                await asyncio.wait_for(
+                                    _drain_trailing_usage(iterator, trailer_state), _USAGE_TRAILER_TIMEOUT
+                                )
+                        finally:
+                            last_usage = trailer_state["usage"]
                     if not completed:
                         raise IncompleteAnswerError("连接已结束，但未收到回答正常完成标记")
                     if not has_text:
                         raise IncompleteAnswerError("Chat API 未返回有效回答内容")
+                    if used_stream_options_fallback:
+                        with self._metrics_lock:
+                            self._unsupported_stream_options.add(endpoint_key)
                     return
                 except IncompleteAnswerError:
                     raise
                 except Exception as exc:
+                    if completed:
+                        if has_text:
+                            if used_stream_options_fallback:
+                                with self._metrics_lock:
+                                    self._unsupported_stream_options.add(endpoint_key)
+                            return
+                        raise IncompleteAnswerError("Chat API 未返回有效回答内容") from exc
                     if emitted:
                         raise IncompleteAnswerError(f"流式连接中断（{type(exc).__name__}），回答未完成") from exc
+                    if "stream_options" in request and _rejects_stream_options(exc):
+                        del request["stream_options"]
+                        used_stream_options_fallback = True
+                        continue
                     if _context_overflow(exc):
                         raise ContextOverflowError("Chat 上下文超限，正在缩减证据") from exc
                     if attempt == self.retries:
@@ -428,7 +545,8 @@ class ChatService:
                         with suppress(Exception):
                             await stream.close()
                     self._finish_request(started, output_chars, last_usage)
-                await asyncio.sleep(0.8 * (attempt + 1))
+                attempt += 1
+                await asyncio.sleep(0.8 * attempt)
         finally:
             if owns_client:
                 await client.close()

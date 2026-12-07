@@ -517,15 +517,24 @@ class LoopbackTransportTests(unittest.TestCase):
         worker.start()
         base_url = f"http://127.0.0.1:{server.server_address[1]}/v1"
         try:
+            import openai
             from openai import OpenAI
-            service = EmbeddingService(
-                client_factory=lambda **kwargs: OpenAI(
-                    api_key="test-key", base_url=base_url, timeout=10.0, max_retries=0),
-                retries=2,
-            )
-            with patch("app.retrieval.embedding_service.time.sleep"):
-                vector = service.embed_query("环回限流与畸形响应", "test-key", base_url,
-                                             "text-embedding-v4", 2)
+
+            client_cls = getattr(openai, "DefaultHttpxClient", None)
+            if client_cls is None:
+                import httpx
+                client_cls = httpx.Client
+
+            with client_cls(trust_env=False) as http_client:
+                service = EmbeddingService(
+                    client_factory=lambda **kwargs: OpenAI(
+                        api_key="test-key", base_url=base_url, timeout=10.0, max_retries=0,
+                        http_client=http_client),
+                    retries=2,
+                )
+                with patch("app.retrieval.embedding_service.time.sleep"):
+                    vector = service.embed_query("环回限流与畸形响应", "test-key", base_url,
+                                                 "text-embedding-v4", 2)
         finally:
             server.shutdown()
             server.server_close()

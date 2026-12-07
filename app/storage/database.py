@@ -12,7 +12,7 @@ from app.models import (
 )
 
 # 所有建表语句集中在这里，应用启动时会自动执行且不会覆盖已有数据。
-SCHEMA = """
+_BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
  project_id TEXT PRIMARY KEY, name TEXT NOT NULL, source_type TEXT NOT NULL CHECK(source_type IN ('directory','zip')),
  source_path TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, current_version_id TEXT
@@ -116,9 +116,13 @@ CREATE INDEX IF NOT EXISTS idx_embedding_cache_lookup ON embedding_cache(embeddi
 CREATE INDEX IF NOT EXISTS idx_embeddings_row ON embeddings(index_id, vector_row);
 CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_turn ON messages(conversation_id, turn_id);
-CREATE INDEX IF NOT EXISTS idx_conversations_proj_ver ON conversations(project_id, version_id);
 CREATE INDEX IF NOT EXISTS idx_evidences_message ON evidences(message_id);
 """
+
+_CONVERSATION_VERSION_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_conversations_proj_ver ON conversations(project_id, version_id)"
+)
+SCHEMA = _BASE_SCHEMA + _CONVERSATION_VERSION_INDEX + ";\n"
 
 class Repository:
     def __init__(self, db_path: Path) -> None:
@@ -131,11 +135,12 @@ class Repository:
                 raise RuntimeError("数据库由更新版本创建，请使用兼容的新版本程序")
             # 旧库先补齐索引依赖的历史列，否则 SCHEMA 中的建索引语句会失败。
             self._migrate_message_turn_ids(conn)
-            version_column_added = self._add_conversation_version_column(conn)
-            conn.executescript(SCHEMA)
+            conn.executescript(_BASE_SCHEMA)
             self._migrate_chunk_modes(conn)
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute("INSERT OR IGNORE INTO project_history(project_id) SELECT project_id FROM projects")
-            self._migrate_conversation_versions(conn, version_column_added)
+            self._migrate_conversation_versions(conn)
+            conn.execute(_CONVERSATION_VERSION_INDEX)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(vector_indexes)")}
             if "text_version" not in columns:
                 conn.execute("ALTER TABLE vector_indexes ADD COLUMN text_version INTEGER NOT NULL DEFAULT 0")
@@ -189,20 +194,7 @@ class Repository:
             conn.execute("PRAGMA foreign_keys = ON")
 
     @staticmethod
-    def _add_conversation_version_column(conn: sqlite3.Connection) -> bool:
-        """在 SCHEMA 建索引之前给旧库 conversations 补 version_id 列。
-
-        只加列、不回填，回填仍由 _migrate_conversation_versions 统一完成；
-        否则 SCHEMA 里的 idx_conversations_proj_ver 会在旧库上直接报错。
-        """
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
-        if not columns or "version_id" in columns:
-            return False
-        conn.execute("ALTER TABLE conversations ADD COLUMN version_id TEXT")
-        return True
-
-    @staticmethod
-    def _migrate_conversation_versions(conn: sqlite3.Connection, version_column_added: bool = False) -> None:
+    def _migrate_conversation_versions(conn: sqlite3.Connection) -> None:
         """给会话补上版本维度，只在不破坏旧数据的前提下原地加列并回填。
 
         旧版本没有记录会话所属版本。回填只在该会话的全部回答都指向同一个版本时
@@ -211,14 +203,13 @@ class Repository:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
         if not columns:
             return
-        if "version_id" not in columns:
+        version_column_added = "version_id" not in columns
+        if version_column_added:
             conn.execute("ALTER TABLE conversations ADD COLUMN version_id TEXT")
-            version_column_added = True
         if "updated_at" not in columns:
             conn.execute("ALTER TABLE conversations ADD COLUMN updated_at TEXT")
         conn.execute("UPDATE conversations SET updated_at=created_at WHERE updated_at IS NULL")
         if not version_column_added:
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_conversations_proj_ver ON conversations(project_id, version_id)")
             return
         rows = conn.execute(
             "SELECT c.conversation_id, COUNT(DISTINCT a.version_id) AS version_count, "
@@ -230,7 +221,6 @@ class Repository:
         updates = [(row["version_id"], row["conversation_id"]) for row in rows if row["version_count"] == 1]
         if updates:
             conn.executemany("UPDATE conversations SET version_id=? WHERE conversation_id=?", updates)
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_conversations_proj_ver ON conversations(project_id, version_id)")
 
     def _configure_wal(self, conn: sqlite3.Connection) -> None:
         """磁盘数据库启用 WAL 日志模式，提升后台写入与界面并发读取的稳定性。"""

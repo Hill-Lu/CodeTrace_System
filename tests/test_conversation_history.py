@@ -265,6 +265,39 @@ class ConversationStoreTests(unittest.TestCase):
         self.assertEqual(self._table_counts(), before)
         self.assertEqual(len(self.repository.conversation_transcript("c1")), 2)
 
+    def test_repaired_legacy_database_backfills_conversation_version_once(self) -> None:
+        from app.updates.release import SCHEMA_VERSION
+
+        repo = self.repository
+        self._answer("c1", "p1", "v1", "question", "answer")
+        with repo.connection() as conn:
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("DROP INDEX idx_conversations_proj_ver")
+            conn.execute("ALTER TABLE conversations DROP COLUMN version_id")
+            conn.execute("PRAGMA user_version = 0")
+            conn.execute("INSERT INTO project_history(project_id) VALUES ('orphan')")
+
+        with self.assertRaisesRegex(RuntimeError, "外键完整性校验失败"):
+            Repository(repo.db_path)
+
+        with repo.connection() as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
+            self.assertNotIn("version_id", columns)
+            conn.execute("DELETE FROM project_history WHERE project_id='orphan'")
+
+        repo = Repository(repo.db_path)
+        with repo.connection() as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            self.assertEqual(conn.execute(
+                "SELECT version_id FROM conversations WHERE conversation_id='c1'").fetchone()[0], "v1")
+            conn.execute("UPDATE conversations SET version_id=NULL WHERE conversation_id='c1'")
+
+        repo = Repository(repo.db_path)
+        with repo.connection() as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT version_id FROM conversations WHERE conversation_id='c1'").fetchone()[0])
+
     def test_legacy_conversations_are_backfilled_only_when_unambiguous(self) -> None:
         path = self.root / "legacy.sqlite3"
         connection = sqlite3.connect(path)
