@@ -22,12 +22,16 @@ release-output/
 *.private.key
 *.pem
 
-# 本地部署、说明、验证与截图
+# 本地部署、网页、截图脚本与未精选过程文档
 /deploy/
 /website/
-/docs/
-/tests/
 /.screenshots/
+/docs/*
+!/docs/schema.sql
+!/docs/deployment-admin-manual.md
+!/docs/assets/
+/docs/assets/*
+!/docs/assets/app-screenshot.png
 
 # 保留构建、启动和签名更新功能所需的工具源码
 /tools/*
