@@ -143,12 +143,13 @@ class MultiRoundContextTests(unittest.TestCase):
     def test_stream_options_rejection_in_first_sse_event(self):
         from openai import APIError
 
+        request = SimpleNamespace(headers={})
         for error in (
-            APIError("Invalid request", SimpleNamespace(),
+            APIError("Invalid request", request,
                      body={"error": {"param": "stream_options.include_usage"}}),
-            APIError("Error", SimpleNamespace(),
+            APIError("Error", request,
                      body={"error": {"message": "Unsupported parameter"}}),
-            APIError("Error", SimpleNamespace(),
+            APIError("Error", request,
                      body="Unsupported parameter: stream_options"),
         ):
             with self.subTest(error=error):
