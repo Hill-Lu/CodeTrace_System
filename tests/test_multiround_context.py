@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
 from types import SimpleNamespace
 
@@ -96,6 +97,66 @@ class MultiRoundContextTests(unittest.TestCase):
         self.assertEqual(metrics["completion_tokens"], 2)
         self.assertEqual(len(metrics["request_latencies_ms"]), 1)
         self.assertGreaterEqual(metrics["elapsed_ms"], 0)
+
+    def test_finish_request_accepts_bare_usage_payload_and_accumulates(self):
+        service = ChatService()
+        started = service._begin_request([{"role": "user", "content": "追问"}])
+        service._finish_request(started, 1, SimpleNamespace(prompt_tokens=3, completion_tokens=2))
+        service._finish_request(started, 1, SimpleNamespace(prompt_tokens=3, completion_tokens=2))
+        # 既没有 usage 也没有 token 字段时保持为 None，不能写入假数据。
+        service._finish_request(started, 1, SimpleNamespace())
+
+        metrics = service.request_metrics()
+        self.assertEqual(metrics["prompt_tokens"], 6)
+        self.assertEqual(metrics["completion_tokens"], 4)
+        self.assertEqual(metrics["output_chars"], 3)
+
+    def test_streaming_usage_from_final_chunk_reaches_metrics(self):
+        def stream_chunk(text=None, reason=None, usage=None):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(index=0, delta=SimpleNamespace(content=text),
+                                         finish_reason=reason)],
+                usage=usage,
+            )
+
+        class Stream:
+            def __init__(self):
+                self.closed = False
+
+            async def __aiter__(self):
+                yield stream_chunk("回答")
+                yield stream_chunk(None, "stop",
+                                   SimpleNamespace(prompt_tokens=17, completion_tokens=9))
+
+            async def close(self):
+                self.closed = True
+
+        class Client:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+                self.closed = False
+
+            async def create(self, **kwargs):
+                return stream
+
+            async def close(self):
+                self.closed = True
+
+        stream, client = Stream(), Client()
+        service = ChatService(async_client_factory=lambda **kwargs: client, retries=0)
+
+        async def collect():
+            return [text async for text in service.astream_answer(
+                "问题", "代码证据", "test-key", "https://example.invalid/v1", "test-model")]
+
+        self.assertEqual(asyncio.run(collect()), ["回答"])
+        metrics = service.request_metrics()
+        self.assertEqual(metrics["requests"], 1)
+        self.assertEqual(metrics["prompt_tokens"], 17)
+        self.assertEqual(metrics["completion_tokens"], 9)
+        self.assertEqual(metrics["output_chars"], 2)
+        self.assertTrue(stream.closed)
+        self.assertTrue(client.closed)
 
 
 if __name__ == "__main__":

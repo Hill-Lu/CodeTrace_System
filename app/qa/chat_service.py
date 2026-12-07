@@ -196,9 +196,21 @@ class ChatService:
             self._request_metrics["input_chars"] += input_chars
         return time.perf_counter()
 
+    @staticmethod
+    def _usage_of(response: Any) -> Any:
+        """兼容完整响应对象与其内部 usage，也兼容流式分片里单独携带的 usage。"""
+        if response is None:
+            return None
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            return usage
+        if hasattr(response, "prompt_tokens") or hasattr(response, "completion_tokens"):
+            return response
+        return None
+
     def _finish_request(self, started: float, output_chars: int = 0, response: Any = None) -> None:
         elapsed_ms = (time.perf_counter() - started) * 1000
-        usage = getattr(response, "usage", None) if response is not None else None
+        usage = self._usage_of(response)
         prompt_tokens = getattr(usage, "prompt_tokens", None)
         completion_tokens = getattr(usage, "completion_tokens", None)
         with self._metrics_lock:

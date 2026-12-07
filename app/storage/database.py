@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS code_chunks (
 CREATE TABLE IF NOT EXISTS conversations (
  conversation_id TEXT PRIMARY KEY, project_id TEXT, version_id TEXT, created_at TEXT NOT NULL, updated_at TEXT
 );
-CREATE TABLE IF NOT EXISTS messages (message_id TEXT PRIMARY KEY, conversation_id TEXT, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS messages (message_id TEXT PRIMARY KEY, conversation_id TEXT, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL, turn_id TEXT);
 CREATE TABLE IF NOT EXISTS evidences (evidence_id TEXT PRIMARY KEY, message_id TEXT, chunk_id TEXT NOT NULL, label TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evidence_scores (score_id TEXT PRIMARY KEY, message_id TEXT, score REAL, level TEXT, reason TEXT);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -115,6 +115,8 @@ CREATE INDEX IF NOT EXISTS idx_relations_target ON symbol_relations(version_id, 
 CREATE INDEX IF NOT EXISTS idx_embedding_cache_lookup ON embedding_cache(embedding_input_hash, model, dimensions, text_version);
 CREATE INDEX IF NOT EXISTS idx_embeddings_row ON embeddings(index_id, vector_row);
 CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_turn ON messages(conversation_id, turn_id);
+CREATE INDEX IF NOT EXISTS idx_conversations_proj_ver ON conversations(project_id, version_id);
 CREATE INDEX IF NOT EXISTS idx_evidences_message ON evidences(message_id);
 """
 
@@ -127,11 +129,13 @@ class Repository:
             from app.updates.release import SCHEMA_VERSION
             if conn.execute("PRAGMA user_version").fetchone()[0] > SCHEMA_VERSION:
                 raise RuntimeError("数据库由更新版本创建，请使用兼容的新版本程序")
+            # 旧库先补齐索引依赖的历史列，否则 SCHEMA 中的建索引语句会失败。
+            self._migrate_message_turn_ids(conn)
+            version_column_added = self._add_conversation_version_column(conn)
             conn.executescript(SCHEMA)
             self._migrate_chunk_modes(conn)
             conn.execute("INSERT OR IGNORE INTO project_history(project_id) SELECT project_id FROM projects")
-            self._migrate_conversation_versions(conn)
-            self._migrate_message_turn_ids(conn)
+            self._migrate_conversation_versions(conn, version_column_added)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(vector_indexes)")}
             if "text_version" not in columns:
                 conn.execute("ALTER TABLE vector_indexes ADD COLUMN text_version INTEGER NOT NULL DEFAULT 0")
@@ -185,20 +189,37 @@ class Repository:
             conn.execute("PRAGMA foreign_keys = ON")
 
     @staticmethod
-    def _migrate_conversation_versions(conn: sqlite3.Connection) -> None:
+    def _add_conversation_version_column(conn: sqlite3.Connection) -> bool:
+        """在 SCHEMA 建索引之前给旧库 conversations 补 version_id 列。
+
+        只加列、不回填，回填仍由 _migrate_conversation_versions 统一完成；
+        否则 SCHEMA 里的 idx_conversations_proj_ver 会在旧库上直接报错。
+        """
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
+        if not columns or "version_id" in columns:
+            return False
+        conn.execute("ALTER TABLE conversations ADD COLUMN version_id TEXT")
+        return True
+
+    @staticmethod
+    def _migrate_conversation_versions(conn: sqlite3.Connection, version_column_added: bool = False) -> None:
         """给会话补上版本维度，只在不破坏旧数据的前提下原地加列并回填。
 
         旧版本没有记录会话所属版本。回填只在该会话的全部回答都指向同一个版本时
         进行；跨版本或没有评估记录的旧会话保持未关联，既不删除也不猜测归属。
         """
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
-        if "version_id" in columns:
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_conversations_proj_ver ON conversations(project_id, version_id)")
+        if not columns:
             return
-        conn.execute("ALTER TABLE conversations ADD COLUMN version_id TEXT")
+        if "version_id" not in columns:
+            conn.execute("ALTER TABLE conversations ADD COLUMN version_id TEXT")
+            version_column_added = True
         if "updated_at" not in columns:
             conn.execute("ALTER TABLE conversations ADD COLUMN updated_at TEXT")
         conn.execute("UPDATE conversations SET updated_at=created_at WHERE updated_at IS NULL")
+        if not version_column_added:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_conversations_proj_ver ON conversations(project_id, version_id)")
+            return
         rows = conn.execute(
             "SELECT c.conversation_id, COUNT(DISTINCT a.version_id) AS version_count, "
             "MIN(a.version_id) AS version_id FROM conversations c "
@@ -222,8 +243,10 @@ class Repository:
 
     @staticmethod
     def _migrate_message_turn_ids(conn: sqlite3.Connection) -> None:
-        """为旧库 messages 表原地补齐 turn_id 列与索引，不破坏已有会话记录。"""
+        """为旧库 messages 表原地补齐 turn_id 列与索引；新库由 SCHEMA 直接建好。"""
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
+        if not columns:
+            return
         if "turn_id" not in columns:
             conn.execute("ALTER TABLE messages ADD COLUMN turn_id TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_turn ON messages(conversation_id, turn_id)")

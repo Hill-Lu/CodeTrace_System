@@ -106,7 +106,7 @@ class SettingsDialog(QDialog):
         self.status_label.setWordWrap(True)
         root.addWidget(self.status_label)
 
-        note = QLabel("配置与密钥保存在本机 SQLite 数据库中（未加密），不写入项目代码或日志。")
+        note = QLabel("配置保存在本机 SQLite 数据库中，API 密钥在 Windows 上使用当前用户凭据加密存储，不写入项目代码或日志。")
         note.setObjectName("mutedLabel")
         note.setWordWrap(True)
         root.addWidget(note)

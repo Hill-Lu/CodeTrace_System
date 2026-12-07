@@ -275,6 +275,11 @@ class ConversationStoreTests(unittest.TestCase):
             connection.execute(
                 "CREATE TABLE conversations (conversation_id TEXT PRIMARY KEY, project_id TEXT, "
                 "created_at TEXT NOT NULL)")
+            # 还原旧版消息表：没有 turn_id 列，也缺少 idx_messages_turn 索引。
+            connection.execute("DROP TABLE messages")
+            connection.execute(
+                "CREATE TABLE messages (message_id TEXT PRIMARY KEY, conversation_id TEXT, "
+                "role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL)")
             connection.execute(
                 "INSERT INTO projects (project_id, name, source_type, source_path, created_at, updated_at, "
                 "current_version_id) VALUES ('p1','项目甲','directory','x',?,?,NULL)", (_stamp(), _stamp()))
@@ -307,8 +312,19 @@ class ConversationStoreTests(unittest.TestCase):
             missing_updated = conn.execute(
                 "SELECT COUNT(*) FROM conversations WHERE updated_at IS NULL").fetchone()[0]
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
+            message_columns = {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
+            message_indexes = {row["name"] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='messages'")}
+            message_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            migrated_turns = conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE turn_id IS NULL").fetchone()[0]
 
         self.assertTrue({"version_id", "updated_at"} <= columns)
+        # 旧库 messages 表必须原地补上 turn_id 与索引，且历史消息不丢。
+        self.assertIn("turn_id", message_columns)
+        self.assertTrue({"idx_messages_turn", "idx_messages_conv_created"} <= message_indexes)
+        self.assertEqual(message_count, 4)
+        self.assertEqual(migrated_turns, 4)
         self.assertEqual(versions["c-single"], "v1")   # 全部回答指向同一版本，可以安全回填
         self.assertIsNone(versions["c-mixed"])          # 跨版本会话不猜测归属
         self.assertIsNone(versions["c-unknown"])        # 没有评估记录的旧会话保持未关联

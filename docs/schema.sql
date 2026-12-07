@@ -77,12 +77,14 @@ CREATE TABLE IF NOT EXISTS conversations (
     created_at TEXT NOT NULL,
     updated_at TEXT
 );
+-- turn_id 标识同一轮提问与回答，历史库由运行时迁移补列。
 CREATE TABLE IF NOT EXISTS messages (
     message_id TEXT PRIMARY KEY,
     conversation_id TEXT,
     role TEXT NOT NULL,
     content TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    turn_id TEXT
 );
 CREATE TABLE IF NOT EXISTS evidences (
     evidence_id TEXT PRIMARY KEY,
@@ -177,4 +179,6 @@ CREATE INDEX IF NOT EXISTS idx_embedding_cache_lookup
  ON embedding_cache(embedding_input_hash, model, dimensions, text_version);
 CREATE INDEX IF NOT EXISTS idx_embeddings_row ON embeddings(index_id, vector_row);
 CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_turn ON messages(conversation_id, turn_id);
+CREATE INDEX IF NOT EXISTS idx_conversations_proj_ver ON conversations(project_id, version_id);
 CREATE INDEX IF NOT EXISTS idx_evidences_message ON evidences(message_id);
