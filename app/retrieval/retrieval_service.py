@@ -58,7 +58,7 @@ class RetrievalService:
                 if query_index and query_index <= len(plan.aspects):
                     sources[item.chunk_id].add(plan.aspects[query_index - 1].aspect_id)
         if total <= 8 and hasattr(self.repository, "list_chunks"):
-            # 小项目全部参与分析，不因向量索引只返回部分候选而漏掉 AST 块。
+            # 小项目全部参与分析，不因向量索引只返回部分候选而漏掉代码块。
             for row in self.repository.list_chunks(version_id):
                 scores.setdefault(row["chunk_id"], 0.0)
                 sources[row["chunk_id"]].add("small_project")

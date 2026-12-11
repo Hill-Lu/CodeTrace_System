@@ -1,4 +1,4 @@
-"""从 Tree-sitter AST 提取轻量符号关系，目标不唯一时只保留名称。"""
+"""从 Tree-sitter 语法树提取轻量符号关系，目标不唯一时只保留名称。"""
 
 from __future__ import annotations
 

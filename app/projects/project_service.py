@@ -1,4 +1,4 @@
-"""项目导入服务：统一处理目录导入、ZIP 解压、版本和 AST 入库。"""
+"""项目导入服务：统一处理目录导入、ZIP 解压、版本和结构化代码块入库。"""
 
 from __future__ import annotations
 
@@ -120,7 +120,7 @@ class ProjectService:
                 if self.progress: self.progress(f"解析代码，已生成 {len(chunks)} 个代码块", index, len(files))
             if self.progress: self.progress("保存代码块", len(files), len(files))
             self.repository.save_records(version, files, chunks)
-            # 关系属于检索增强数据；抽取异常不影响已经提交的 AST 文件版本。
+            # 关系属于检索增强数据；抽取异常不影响已经提交的代码块文件版本。
             try:
                 self.repository.save_symbol_relations(
                     version.version_id,

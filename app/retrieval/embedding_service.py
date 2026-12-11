@@ -27,7 +27,7 @@ def chunk_text(chunk: Any) -> str:
     symbol = values.get("symbol_name")
     parent = values.get("parent_symbol")
     content = values["content"]
-    # text-embedding-v4 单条输入最多 8192 Token；AST 块通常较短，这里再加字符上限保护。
+    # text-embedding-v4 单条输入最多 8192 Token；结构化代码块通常较短，这里再加字符上限保护。
     content = (content or "")[:32000]
     return (f"文件路径：{relative_path}\n语言：{language}\n节点类型：{node_type}\n"
             f"符号名称：{symbol or '未命名'}\n父级符号：{parent or '无'}\n源码：\n{content}")

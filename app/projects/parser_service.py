@@ -61,7 +61,7 @@ class ParserService:
 
     def parse_file_with_tree(self, file: FileRecord) -> tuple[list[CodeChunk], Any | None]:
         """解析源码并返回代码块与语法树根节点，便于后续符号关系抽取复用单次解析结果。"""
-        # AST 解析失败时不丢弃源码，而是切换为固定行数后备分块。
+        # Tree-sitter 语法树解析失败时不丢弃源码，而是切换为固定行数后备分块。
         if file.content is None or not file.content.strip():
             return [], None
         source = file.content.encode("utf-8")
@@ -69,7 +69,7 @@ class ParserService:
             tree = Parser(GRAMMARS[file.language]).parse(source)
             # 有语法错误时不返回不可靠的半截符号，统一使用后备块。
             if tree.root_node.has_error:
-                raise ValueError("AST 包含语法错误")
+                raise ValueError("语法树包含语法错误")
             found: list[tuple[Any, Any, str, str | None, Any]] = []
 
             def walk(node: Any, scopes: tuple[tuple[str, str], ...] = (), range_node: Any | None = None, suppress_callable: bool = False) -> None:

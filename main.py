@@ -1,6 +1,6 @@
 """代码问答工作台主窗口和导入交互。
 
-当前版本已经接入目录和 ZIP 导入、AST 分块、SQLite 查询、向量检索、
+当前版本已经接入目录和 ZIP 导入、Tree-sitter 结构化分块、SQLite 查询、向量检索、
 源码定位与带代码引用的问答。
 """
 
@@ -1879,7 +1879,7 @@ class CodeLensWindow(QMainWindow):
             self.statusBar().showMessage("对话已完成并保存 · 代码证据相关性低，未附加代码引用")
         elif payload.get("ai_available"):
             self.statusBar().showMessage(
-                f"问答完成：AST 候选 {candidate_count}，AI 筛选 {payload.get('ai_selected_count', 0)}，"
+                f"问答完成：候选代码块 {candidate_count}，AI 筛选 {payload.get('ai_selected_count', 0)}，"
                 f"展示 {payload.get('displayed_count', 0)} 个代码块"
             )
         else:

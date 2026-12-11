@@ -32,7 +32,7 @@ class FailedFilesDialog(QDialog):
         layout.setSpacing(10)
 
         intro = QLabel(
-            f"共 {len(rows)} 个文件未能完成 AST 解析。这些文件已跳过，不影响其它文件的检索。"
+            f"共 {len(rows)} 个文件未能完成语法树解析。这些文件已跳过，不影响其它文件的检索。"
         )
         intro.setObjectName("mutedLabel")
         intro.setWordWrap(True)

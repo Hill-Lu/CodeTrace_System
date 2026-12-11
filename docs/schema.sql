@@ -1,4 +1,4 @@
--- AST System SQLite 数据库初始化脚本
+-- CodeTrace System SQLite 数据库初始化脚本
 -- 数据库文件默认位置：%LOCALAPPDATA%\CodeTrace_System\data\codetrace_system.sqlite3
 PRAGMA foreign_keys = ON;
 -- Runtime registers schema baseline 1 after validating legacy tables.
@@ -129,7 +129,7 @@ CREATE TABLE IF NOT EXISTS embedding_cache (
  UNIQUE(embedding_input_hash, model, dimensions, text_version)
 );
 
--- AST 符号关系与可解释问答评估；老数据保留，新增表幂等建立。
+-- 语法树符号关系与可解释问答评估；老数据保留，新增表幂等建立。
 CREATE TABLE IF NOT EXISTS symbol_relations (
  relation_id TEXT PRIMARY KEY, version_id TEXT NOT NULL, source_chunk_id TEXT NOT NULL,
  relation_type TEXT NOT NULL, target_symbol TEXT NOT NULL, target_chunk_id TEXT,
